@@ -10,11 +10,11 @@
 
 ## Version History
 
+### Pending Release
+
 ### v1.10.0
 
 - :arrow_up: Update Core Dependencies
-
-### Pending Release
 
 ### v1.9.0
 
