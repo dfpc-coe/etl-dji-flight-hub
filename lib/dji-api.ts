@@ -94,6 +94,8 @@ export const StreamConverter = Type.Object({
     converter_name: Type.Optional(Type.String()),
     sn: Type.Optional(Type.String()),
     camera: Type.Optional(Type.String()),
+    /** initialized, running or stopped */
+    state: Type.Optional(Type.String()),
     auto_push_stream: Type.Optional(Type.Boolean()),
     bypass_option: Type.Optional(Type.Object({
         url: Type.Optional(Type.String())
@@ -102,6 +104,10 @@ export const StreamConverter = Type.Object({
 
 const StreamConverterList = Type.Object({
     list: Type.Optional(Type.Array(StreamConverter))
+}, { additionalProperties: true });
+
+const StreamConverterCreated = Type.Object({
+    converter_id: Type.String()
 }, { additionalProperties: true });
 
 const Empty = Type.Object({}, { additionalProperties: true });
@@ -442,8 +448,8 @@ export class DJIApi {
     async createStreamConverter(
         project: string,
         converter: { name: string, sn: string, camera: string, url: string }
-    ): Promise<void> {
-        await this.request('POST', '/live-stream/converter', Empty, {
+    ): Promise<string> {
+        const data = await this.request('POST', '/live-stream/converter', StreamConverterCreated, {
             project,
             body: {
                 converter_name: converter.name,
@@ -453,6 +459,8 @@ export class DJIApi {
                 schema_option: { url: converter.url }
             }
         });
+
+        return data.converter_id;
     }
 
     async enableStreamConverter(project: string, id: string): Promise<void> {

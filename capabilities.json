@@ -4,7 +4,7 @@
     "description": "Polls the DJI FlightHub 2 OpenAPI for aircraft, dock, and remote controller locations and posts them to the map as Cursor-on-Target.",
     "compute": {
         "memory": 512,
-        "timeout": 60
+        "timeout": 900
     },
     "permissions": [
         {

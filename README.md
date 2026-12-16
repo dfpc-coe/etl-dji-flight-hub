@@ -11,8 +11,8 @@ Cursor-on-Target.
 
 The FlightHub 2 OpenAPI is a polled REST API. Device lists describe which devices exist and whether they
 are online but do not contain coordinates - the location of a device is only published in its Thing Model
-(state), which has to be requested per device under the Project that owns it. Each scheduled invocation
-therefore makes the following requests:
+(state), which has to be requested per device under the Project that owns it. The following requests are
+therefore made when an invocation starts and every minute while it is streaming:
 
 | Step | Request | Purpose |
 | ---- | ------- | ------- |
@@ -28,13 +28,36 @@ only returned by the Organization scope list in step 3, where they occupy the `g
 with no `drone`. The Organization list does not say which Project a device belongs to, so step 4 probes
 each Project in turn until one accepts the serial number.
 
-Every invocation makes `3 + <projects> + <online devices>` requests plus up to `<projects>` requests for
+Each pass makes `3 + <projects> + <online devices>` requests plus up to `<projects>` requests for
 each device that is not paired with a Dock. Setting `DJI_PROJECTS` does not remove the Project list
 request, as it is the source of the Project names, but does limit the device list & Project lookup
 requests.
 
-A failure to list the Projects fails the invocation. A failure for a single Project or device is logged
-and the remaining devices are still submitted.
+A device that is sending telemetry is not requested in step 5, as its Thing Model has less detail.
+
+A failure to list the Projects when starting fails the invocation. A failure for a single Project or device
+is logged and the remaining devices are still submitted.
+
+### Invocations
+
+The Layer is scheduled every 10 seconds but only one invocation, the owner, does any work. It streams until
+shortly before the Layer timeout while the others exit within a second or so. The owner is recorded in the
+ephemeral store of the Layer:
+
+| Property | Purpose |
+| -------- | ------- |
+| `owner` | Random ID of the invocation, empty once it has finished |
+| `heartbeat` | Updated every 10 seconds. The owner is presumed dead after 30 seconds and the next invocation replaces it |
+| `handoff` | Set by the owner a minute before the timeout, after which the next invocation replaces it |
+| `connected` | The owner is receiving telemetry |
+| `video` | Lease, converter & attempts of each aircraft. See [Live Video](#live-video) |
+
+With the default timeout of 900 seconds an owner asks to be replaced after 14 minutes and continues to submit
+locations until its successor is `connected`, or until 14 minutes 30 seconds if there is none. It must finish before
+the timeout, as Lambda treats a timeout as a failure and retries it. The owner also finishes early if the
+environment, task version or permissions of the Layer are changed, so that they apply within about 10 seconds.
+
+The store has no conditional write, so a claim is read back after a second before it is relied upon.
 
 ### Map Pins
 
@@ -75,11 +98,10 @@ socket at `/duplex/web` on the same host as the OpenAPI, and the socket accepts 
 This channel is not documented by DJI - it was derived from the FlightHub 2 web application and may
 change without notice.
 
-With `DJI_WEBSOCKET` enabled (the default), each invocation submits the Thing Model snapshot and then
-holds the socket open for `STREAM_DURATION` seconds, submitting every device whose telemetry changed
-each `STREAM_INTERVAL` seconds. The default schedule is therefore `rate(1 minute)` with a 50 second
-stream, which leaves a few seconds between invocations; `STREAM_DURATION` must stay below both the
-schedule interval and the Layer timeout (60 seconds for a 1 minute schedule is sufficient).
+With `DJI_WEBSOCKET` enabled (the default), the [owner](#invocations) submits the Thing Model snapshot and then
+holds the socket open, submitting every device whose telemetry changed each `STREAM_INTERVAL` seconds. The
+socket is reopened if it is closed or stops answering pings. It is held open while no device is online, so
+that one is submitted as soon as it appears.
 
 | Step | Message | Purpose |
 | ---- | ------- | ------- |
@@ -93,8 +115,8 @@ to the `org_uuid` of the first Project. Devices that only appear on the stream (
 not returned by any OpenAPI device list) are classified by the shape of their OSD and attributed to the
 Project named in the message's `to` list.
 
-The stream is a near real-time feed with no history, so a device that is offline for the whole
-invocation produces nothing from it. The Thing Model snapshot still covers those devices.
+The stream is a near real-time feed with no history, so a device that is offline
+produces nothing from it. The Thing Model snapshot still covers those devices.
 
 ### Live Video
 
@@ -111,9 +133,20 @@ push the camera to an RTMP URL:
 | 2 | `GET /openapi/{version}/stream-converters` | List the stream converters of the Organization |
 | 3 | `POST`, `PATCH` or `GET /api/connection/{connection}/video/lease` (CloudTAK) | Create, renew or retrieve the lease of the aircraft and its RTMP & HLS URLs |
 | 4 | `POST /openapi/{version}/live-stream/converter` | Create the converter `cloudtak-<layer>-<serial>` for the lease's RTMP URL |
+| 5 | `PUT /openapi/{version}/live-stream/converter/{id}` | Enable the converter |
+| 6 | `GET` the HLS URL | Check whether the Media Server is receiving the stream |
 
-Steps 3 & 4 are made once per aircraft per invocation, and step 4 only if the converter does not already
-exist. The camera is the first payload index (ie `88-0-0`) the aircraft reports. Aircraft flown from a Remote
+The [owner](#invocations) compares the leases & converters with the online aircraft every 15 seconds and only makes the
+requests that are needed. The video itself passes directly from FlightHub 2 to the Media Server, so it is not
+interrupted when an invocation ends:
+
+- A converter whose stream can be played is never modified, other than renewing its lease
+- The video is attached to the CoT only while its stream can be played. If that cannot be determined, the
+  `running` state of the converter is used
+- A converter that does not deliver video within 2 minutes of the aircraft being online is deleted, and created
+  again on the next pass. The delay doubles with each attempt up to 32 minutes, and is reset once the aircraft goes offline
+
+The camera is the first payload index (ie `88-0-0`) the aircraft reports. Aircraft flown from a Remote
 Controller only report it on the telemetry stream, so `DJI_WEBSOCKET` must be enabled the first time one is seen.
 
 Leases last 24 hours and are renewed when less than 2 hours remain, including while the aircraft is offline, so
@@ -121,7 +154,7 @@ that FlightHub 2 has somewhere to push as soon as it comes online.
 
 Video is best effort and never prevents locations from being submitted. If the FlightHub 2 plan does not support
 stream converters, the Layer does not have the `video:*` permission, or CloudTAK has no Media Server, the reason
-is logged and aircraft are submitted without video. It is attempted again on the next invocation.
+is logged and aircraft are submitted without video. It continues to be attempted.
 
 Note that:
 
@@ -160,10 +193,12 @@ and in the feature metadata.
 
 | File | Contents |
 | ---- | -------- |
-| `task.ts` | ETL contract (input schema, invocation defaults) and the `control()` flow: discover Projects & devices, snapshot, pins, stream |
+| `task.ts` | ETL contract (input schema, invocation defaults) and the `control()` flow: claim the Layer, discover Projects & devices, snapshot, pins, stream |
 | `lib/dji-api.ts` | `DJIApi` OpenAPI client (request envelope, Projects, device lists, Thing Model, Organization UUID), the DJI data model and telemetry utilities (mode names, payload & Laser Range Finder lookup) |
 | `lib/dji-api-markers.ts` | Map element groups: `markers()` fetch and `markerToFeature()` CoT mapping |
 | `lib/dji-socket.ts` | `DJISocket` client for the FlightHub 2 web socket - authentication, subscription, keepalive, acknowledgements, telemetry delivery |
+| `lib/ownership.ts` | `Ownership` - the claim, heartbeat & handover of the Layer between invocations |
+| `lib/timers.ts` | Timeout, sleep & repeating task utilities |
 | `lib/video.ts` | `VideoStreams` - CloudTAK video leases and the FlightHub 2 stream converters that push to them |
 | `lib/features.ts` | Device state to CoT Features (`stateToFeatures()`), the output metadata schema and stream-only device classification |
 
@@ -182,7 +217,6 @@ and in the feature metadata.
 | `PINS_DISTRIBUTED_ONLY` | Only submit elements from groups distributed to Remote Controllers, skipping the Default group (default `false`) |
 | `INCLUDE_VIDEO` | Forward the live video of online aircraft to the CloudTAK Media Server and attach it to the aircraft (default `true`). See [Live Video](#live-video) |
 | `DJI_WEBSOCKET` | Stream live telemetry from the FlightHub 2 web socket after the Thing Model snapshot (default `true`). See [Live Telemetry Stream](#live-telemetry-stream) |
-| `STREAM_DURATION` | Seconds to hold the stream open per invocation (default `50`) |
 | `STREAM_INTERVAL` | Seconds between live submissions (default `2`) |
 | `DEBUG` | Print submitted features in the logs |
 
@@ -273,8 +307,9 @@ confirmed:
   documentation above and is covered by tests against a mock of the documented responses
 - **Confirmed**: Stream converters can be created, listed, updated & deleted on the US Public Cloud with an Organization
   Key, although DJI's documentation tags creation as Private Cloud Only. The aircraft may be offline and the URL is not validated
-- **Not confirmed**: A converter pushing video from an aircraft that is online, including whether it starts by itself and whether
-  MediaMTX accepts it - [mediamtx#3301](https://github.com/bluenviron/mediamtx/issues/3301) reports a failure with FlightHub 2
+- **Confirmed**: Creating a converter immediately after deleting the previous one can fail with `213025 createBaseVolcConverter fail`
+  while still storing a converter, which then remained `initialized` with the aircraft online
+- **Not confirmed**: A converter pushing video from an aircraft that is online, including whether MediaMTX accepts it - [mediamtx#3301](https://github.com/bluenviron/mediamtx/issues/3301) reports a failure with FlightHub 2
 - **Assumed**: `gimbal_yaw` is relative to true north, as `attitude_head` is documented to be. If sensor cones are
   drawn relative to the nose of the aircraft this assumption is wrong
 - **Unknown**: Rate limits. Error `210429` (Operations too frequent) exists - lengthen the Layer schedule if it is logged

@@ -38,8 +38,9 @@ export type DJISocketOptions = {
 };
 
 export type StreamOptions = {
-    /** Seconds to hold the socket open */
-    duration: number;
+    /** Closes the socket */
+    signal: AbortSignal;
+    onOpen?: () => void;
     onTelemetry: (telemetry: Telemetry) => void;
     /** Called every `interval` seconds while the socket is open */
     interval?: number;
@@ -66,13 +67,15 @@ export class DJISocket {
     }
 
     /**
-     * Subscribe & deliver telemetry until the duration elapses or the server
-     * closes the socket. Resolves with the number of telemetry messages received
+     * Subscribe & deliver telemetry until the signal aborts or the socket is closed or stops responding. Resolves with the number of telemetry messages received
      */
     async stream(opts: StreamOptions): Promise<number> {
+        if (opts.signal.aborted) return 0;
+
         const ws = new WebSocket(DJISocket.url(this.opts.url, this.opts.key));
 
         let received = 0;
+        let heard = Date.now();
 
         const send = (message: Record<string, unknown>) => {
             if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
@@ -86,7 +89,7 @@ export class DJISocket {
                 if (finished) return;
                 finished = true;
                 for (const timer of timers) clearInterval(timer);
-                clearTimeout(deadline);
+                opts.signal.removeEventListener('abort', finish);
                 try {
                     ws.close();
                 } catch {
@@ -95,9 +98,16 @@ export class DJISocket {
                 resolve();
             };
 
-            const deadline = setTimeout(finish, opts.duration * 1000);
+            opts.signal.addEventListener('abort', finish);
 
-            const ping = this.opts.ping ?? 0;
+            const ping = (this.opts.ping ?? 15) * 1000;
+
+            // Every ping is answered, so silence means that the connection was lost
+            timers.push(setInterval(() => {
+                if (Date.now() - heard < ping * 3) return;
+                console.error('not ok - websocket stopped responding');
+                finish();
+            }, ping));
 
             ws.addEventListener('open', () => {
                 send({
@@ -112,9 +122,12 @@ export class DJISocket {
                     }
                 });
 
+                if (finished) return;
+                if (opts.onOpen) opts.onOpen();
+
                 timers.push(setInterval(() => {
                     if (ws.readyState === WebSocket.OPEN) ws.send('ping');
-                }, (ping > 0 ? ping : 15) * 1000));
+                }, ping));
 
                 if (opts.onInterval && opts.interval !== undefined && opts.interval > 0) {
                     const onInterval = opts.onInterval;
@@ -127,6 +140,8 @@ export class DJISocket {
             });
 
             ws.addEventListener('message', (event) => {
+                heard = Date.now();
+
                 let message: unknown;
 
                 try {

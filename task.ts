@@ -1,7 +1,7 @@
 import type { Static, TSchema } from '@sinclair/typebox';
 import { Type } from '@sinclair/typebox';
 import type { Event } from '@tak-ps/etl';
-import ETL, { SchemaType, handler as internal, local, Feature, DataFlowType, InvocationType } from '@tak-ps/etl';
+import ETL, { SchemaType, handler as internal, local, fetch, Feature, DataFlowType, InvocationType } from '@tak-ps/etl';
 import { DJIApi, DeviceState, deviceClass, stripNulls, validate } from './lib/dji-api.js';
 import type { DevicePair, Project } from './lib/dji-api.js';
 import { markers, markerToFeature } from './lib/dji-api-markers.js';
@@ -9,6 +9,8 @@ import { DJISocket } from './lib/dji-socket.js';
 import type { Telemetry } from './lib/dji-socket.js';
 import { OutputSchema, inferTracked, stateToFeatures } from './lib/features.js';
 import type { Tracked } from './lib/features.js';
+import { Ownership } from './lib/ownership.js';
+import { every, sleep, within } from './lib/timers.js';
 import { VideoStreams } from './lib/video.js';
 
 /**
@@ -62,12 +64,7 @@ const InputSchema = Type.Object({
     }),
     'DJI_WEBSOCKET': Type.Boolean({
         default: true,
-        description: 'After the Thing Model snapshot, hold the FlightHub 2 web socket open and submit live telemetry as it arrives'
-    }),
-    'STREAM_DURATION': Type.Integer({
-        default: 50,
-        minimum: 1,
-        description: 'Seconds to stream live telemetry per invocation - keep below the Layer timeout and the schedule interval'
+        description: 'After the Thing Model snapshot, hold the FlightHub 2 web socket open until shortly before the Layer timeout and submit live telemetry as it arrives'
     }),
     'STREAM_INTERVAL': Type.Integer({
         default: 2,
@@ -83,12 +80,58 @@ const InputSchema = Type.Object({
 type Env = Static<typeof InputSchema>;
 type InputFeature = Static<typeof Feature.InputFeature>;
 
+/**
+ * The part of the Layer that is read repeatedly while streaming
+ */
+const LiveLayer = Type.Object({
+    connection: Type.Union([Type.Null(), Type.Integer()]),
+    enabled: Type.Boolean(),
+    task: Type.String(),
+    permissions: Type.Array(Type.String()),
+    incoming: Type.Object({
+        environment: Type.Unknown(),
+        config: Type.Optional(Type.Unknown()),
+        ephemeral: Type.Unknown()
+    }, { additionalProperties: true })
+}, { additionalProperties: true });
+
+/**
+ * What is known about the Organization, refreshed while streaming
+ */
+type Session = {
+    projects: Static<typeof Project>[];
+    known: Map<string, Tracked>;
+    /** Every serial number in the Organization, if it could be determined */
+    listed: Set<string> | undefined;
+    /** When each device last sent telemetry */
+    heard: Map<string, number>;
+};
+
 export default class Task extends ETL {
     static name = 'etl-dji-flight-hub'
     static flow = [ DataFlowType.Incoming ];
     static invocation = [ InvocationType.Schedule ];
     static invocationDefaults = {
-        schedule: { enabled: true, cron: 'rate(1 minute)' }
+        schedule: { enabled: true, cron: 'rate(10 seconds)' }
+    };
+
+    /** Epoch milliseconds at which the invocation is terminated, derived from the Layer timeout if not set */
+    end?: number;
+
+    /** Milliseconds */
+    timing = {
+        settle: 1000,
+        stale: 30 * 1000,
+        heartbeat: 10 * 1000,
+        // Heartbeat while waiting to be replaced
+        handoff: 2 * 1000,
+        // Reserved before the end to finish cleanly & before that to be replaced
+        margin: 30 * 1000,
+        refresh: 60 * 1000,
+        video: 15 * 1000,
+        stuck: 2 * 60 * 1000,
+        reconnect: 1000,
+        submit: 20 * 1000
     };
 
     async schema(
@@ -227,23 +270,21 @@ export default class Task extends ETL {
     }
 
     /**
-     * Thing Model snapshot of each device
+     * Thing Model of each device
      */
-    async snapshot(env: Env, api: DJIApi, tracked: Tracked[], video?: VideoStreams): Promise<InputFeature[]> {
-        const features: InputFeature[] = [];
+    async snapshot(env: Env, api: DJIApi, tracked: Tracked[]): Promise<Array<{ entry: Tracked, state: Static<typeof DeviceState> }>> {
+        const states: Array<{ entry: Tracked, state: Static<typeof DeviceState> }> = [];
 
         const concurrency = 5;
         for (let i = 0; i < tracked.length; i += concurrency) {
             await Promise.all(tracked.slice(i, i + concurrency).map(async (entry) => {
                 try {
                     const state = await api.deviceState(entry.device.sn, entry.project.uuid);
-                    const url = state && entry.device.device_online_status ? await video?.url(entry, state) : undefined;
-                    const feats = state ? stateToFeatures(entry, state, false, url) : [];
 
-                    if (feats.length > 0) {
-                        features.push(...feats);
+                    if (state) {
+                        states.push({ entry, state });
                     } else if (env.DEBUG) {
-                        console.log(`ok - ${entry.device.sn} did not report a location`);
+                        console.log(`ok - ${entry.device.sn} did not report its state`);
                     }
                 } catch (err) {
                     console.error(`not ok - device ${entry.device.sn}:`, err instanceof Error ? err.message : err);
@@ -251,44 +292,53 @@ export default class Task extends ETL {
             }));
         }
 
-        return features;
+        return states;
     }
 
     /**
-     * Existing video leases & stream converters - a failure leaves the aircraft without video
+     * Whether an HLS stream is being served, undefined if it could not be determined
      */
-    async video(
-        api: DJIApi,
-        projects: Static<typeof Project>[],
-        devices: Tracked[],
-        listed: Set<string> | undefined
-    ): Promise<VideoStreams | undefined> {
+    async playable(hls: string): Promise<boolean | undefined> {
         try {
-            const layer = await this.fetchLayer();
-            if (layer.connection === null) throw new Error('Layer must belong to a Connection');
+            const res = await within(10000, 'stream', fetch(hls, { method: 'GET' }));
+            await res.text();
 
-            for (const scope of ['video:read', 'video:create', 'video:update']) {
-                if (await this.hasPermission(scope)) continue;
-                console.log(`ok - skipping video, the Layer does not have the ${scope} permission`);
-                return undefined;
-            }
-
-            const video = new VideoStreams({
-                api,
-                fetch: async (url, opts) => this.fetch(url, opts),
-                connection: layer.connection,
-                layer: layer.id
-            });
-
-            await video.load();
-            if (listed && projects.length > 0) await video.prune(listed, projects[0].uuid);
-            await video.renew(devices);
-
-            return video;
-        } catch (err) {
-            console.error('not ok - video:', err instanceof Error ? err.message : err);
+            if (res.ok) return true;
+            return res.status === 404 ? false : undefined;
+        } catch {
             return undefined;
         }
+    }
+
+    /**
+     * Live video of aircraft, undefined if the Layer is not permitted to manage it
+     */
+    async video(api: DJIApi, ownership: Ownership): Promise<VideoStreams | undefined> {
+        const layer = await this.fetchLayer();
+        if (layer.connection === null) return undefined;
+
+        for (const scope of ['video:read', 'video:create', 'video:update']) {
+            if (await this.hasPermission(scope)) continue;
+            console.log(`ok - skipping video, the Layer does not have the ${scope} permission`);
+            return undefined;
+        }
+
+        return new VideoStreams({
+            api,
+            fetch: async (url, opts) => this.fetch(url, opts),
+            playable: async (hls) => this.playable(hls),
+            connection: layer.connection,
+            layer: layer.id,
+            state: ownership.video,
+            stuckAfter: this.timing.stuck
+        });
+    }
+
+    /**
+     * Update the leases & stream converters, unless another invocation may be doing so
+     */
+    async reconcile(session: Session, ownership: Ownership, video: VideoStreams): Promise<void> {
+        if (ownership.active) await video.reconcile(session.listed, session.projects.at(0)?.uuid);
     }
 
     /**
@@ -317,37 +367,48 @@ export default class Task extends ETL {
     }
 
     /**
-     * Submit live telemetry as it arrives until the stream duration elapses
+     * Submit live telemetry as it arrives until aborted, reconnecting if the socket is lost
      */
     async stream(
         env: Env,
         api: DJIApi,
-        projects: Static<typeof Project>[],
-        known: Map<string, Tracked>,
+        session: Session,
+        ownership: Ownership,
+        signal: AbortSignal,
         video?: VideoStreams
     ): Promise<void> {
-        const byProject = new Map(projects.map((project) => [project.uuid, project]));
-
         const latest: Map<string, Static<typeof DeviceState>> = new Map();
         const projectOf: Map<string, Static<typeof Project>> = new Map();
         const dirty: Set<string> = new Set();
         let flushing = false;
 
+        const identify = (sn: string, state: Static<typeof DeviceState>): Tracked => {
+            return session.known.get(sn) ?? inferTracked(sn, state, projectOf.get(sn));
+        };
+
         const onTelemetry = (telemetry: Telemetry) => {
+            const { sn } = telemetry;
+            let state: Static<typeof DeviceState>;
+
             try {
-                const host = stripNulls(telemetry.host);
-                latest.set(telemetry.sn, validate(DeviceState, { ...latest.get(telemetry.sn), ...host }));
+                // Messages are partial, but those from before an absence no longer apply
+                const recent = Date.now() - (session.heard.get(sn) ?? 0) < this.timing.refresh;
+                state = validate(DeviceState, { ...recent ? latest.get(sn) : undefined, ...stripNulls(telemetry.host) });
             } catch (err) {
-                if (env.DEBUG) console.log(`ok - ${telemetry.sn} telemetry rejected:`, err instanceof Error ? err.message : err);
+                if (env.DEBUG) console.log(`ok - ${sn} telemetry rejected:`, err instanceof Error ? err.message : err);
                 return;
             }
 
+            latest.set(sn, state);
+
             for (const uuid of telemetry.to) {
-                const project = byProject.get(uuid);
-                if (project) projectOf.set(telemetry.sn, project);
+                const project = session.projects.find((entry) => entry.uuid === uuid);
+                if (project) projectOf.set(sn, project);
             }
 
-            dirty.add(telemetry.sn);
+            session.heard.set(sn, Date.now());
+            dirty.add(sn);
+            video?.observe(identify(sn, state), state);
         };
 
         const flush = async () => {
@@ -361,16 +422,13 @@ export default class Task extends ETL {
                     const state = latest.get(sn);
                     if (!state) continue;
 
-                    const tracked = known.get(sn) ?? inferTracked(sn, state, projectOf.get(sn));
-                    if (!this.included(env, tracked)) continue;
-
-                    const url = await video?.url(tracked, state);
-                    features.push(...stateToFeatures(tracked, state, true, url));
+                    const tracked = identify(sn, state);
+                    if (this.included(env, tracked)) features.push(...stateToFeatures(tracked, state, true, video?.url(sn)));
                 }
 
                 dirty.clear();
 
-                if (features.length > 0) await this.submitFeatures(env, features);
+                if (features.length > 0) await within(this.timing.submit, 'submission', this.submitFeatures(env, features));
             } catch (err) {
                 console.error('not ok - stream submit:', err instanceof Error ? err.message : err);
             } finally {
@@ -381,18 +439,33 @@ export default class Task extends ETL {
         const socket = new DJISocket({
             url: api.url,
             key: api.key,
-            organization: api.organization(projects)
+            organization: api.organization(session.projects)
         });
 
-        await socket.stream({
-            duration: env.STREAM_DURATION,
-            interval: env.STREAM_INTERVAL,
-            onTelemetry,
-            onInterval: flush,
-            onClose: (code, received) => {
-                console.log(`ok - websocket closed (${code}) after ${received} telemetry messages`);
-            }
-        });
+        let wait = this.timing.reconnect;
+        while (!signal.aborted) {
+            const received = await socket.stream({
+                interval: env.STREAM_INTERVAL,
+                signal,
+                onOpen: () => {
+                    ownership.connected = true;
+                    ownership.beat().catch((err: unknown) => {
+                        console.error('not ok - heartbeat:', err instanceof Error ? err.message : err);
+                    });
+                },
+                onTelemetry,
+                onInterval: flush,
+                onClose: (code, count) => {
+                    console.log(`ok - websocket closed (${code}) after ${count} telemetry messages`);
+                }
+            });
+
+            if (signal.aborted) break;
+
+            wait = received > 0 ? this.timing.reconnect : Math.min(wait * 2, 30 * 1000);
+            console.log(`ok - reconnecting websocket in ${wait}ms`);
+            await sleep(wait, signal);
+        }
 
         await flush();
     }
@@ -408,36 +481,146 @@ export default class Task extends ETL {
         await this.submit(fc);
     }
 
-    async control(): Promise<void> {
-        const env = await this.env(InputSchema);
-        const api = this.dji(env);
+    /**
+     * Update the Projects & devices and submit everything that is not on the telemetry stream
+     */
+    async refresh(env: Env, api: DJIApi, session: Session, ownership: Ownership, video?: VideoStreams): Promise<void> {
+        const first = session.projects.length === 0;
 
-        const projects = await this.projects(env, api);
-        console.log(`ok - found ${projects.length} projects`);
+        session.projects = await this.projects(env, api);
+        console.log(`ok - found ${session.projects.length} projects`);
 
-        const { devices, listed } = await this.devices(env, api, projects);
-        const polled = devices.filter((entry) => env.INCLUDE_OFFLINE || entry.device.device_online_status);
+        const { devices, listed } = await this.devices(env, api, session.projects);
+        session.known = new Map(devices.map((entry) => [entry.device.sn, entry]));
+        session.listed = listed;
+
+        // The Thing Model has less detail than the telemetry of a device that is streaming
+        const polled = devices.filter((entry) => {
+            return (env.INCLUDE_OFFLINE || entry.device.device_online_status)
+                && Date.now() - (session.heard.get(entry.device.sn) ?? 0) >= this.timing.refresh / 2;
+        });
         console.log(`ok - found ${devices.length} devices (${polled.length} polled)`);
 
-        const video = env.INCLUDE_VIDEO ? await this.video(api, projects, devices, listed) : undefined;
+        const states = await this.snapshot(env, api, polled);
 
-        const features = await this.snapshot(env, api, polled, video);
+        for (const { entry, state } of states) {
+            if (entry.device.device_online_status) video?.observe(entry, state);
+        }
+
+        // Video that is already live must be known before the first submission or it would be removed from the aircraft
+        if (first && video) await this.reconcile(session, ownership, video);
+
+        const features = states.flatMap(({ entry, state }) => {
+            return stateToFeatures(entry, state, false, entry.device.device_online_status ? video?.url(entry.device.sn) : undefined);
+        });
 
         if (env.INCLUDE_PINS) {
-            const pins = await this.pins(env, api, projects);
+            const pins = await this.pins(env, api, session.projects);
             console.log(`ok - found ${pins.length} map elements`);
             features.push(...pins);
         }
 
         if (features.length > 0) await this.submitFeatures(env, features);
+    }
 
-        if (env.DJI_WEBSOCKET) {
-            await this.stream(env, api, projects, new Map(devices.map((entry) => [entry.device.sn, entry])), video);
+    async track(env: Env, ownership: Ownership, changed: () => boolean, end: number): Promise<void> {
+        const margin = Math.min(this.timing.margin, (end - Date.now()) / 4);
+        const deadline = end - margin;
+        const handoff = deadline - margin;
+
+        const api = this.dji(env);
+        const session: Session = { projects: [], known: new Map(), listed: undefined, heard: new Map() };
+        const controller = new AbortController();
+        const timer = setTimeout(() => { controller.abort(); }, deadline - Date.now());
+
+        const stop = [every(() => {
+            if (ownership.lost || ownership.handoff) return this.timing.handoff;
+            if (!env.DJI_WEBSOCKET) return this.timing.heartbeat;
+            return Math.min(this.timing.heartbeat, Math.max(handoff - Date.now(), 0));
+        }, 'heartbeat', async () => {
+            // Being replaced while streaming leaves no gap in the locations
+            const request = env.DJI_WEBSOCKET && !ownership.handoff && Date.now() >= handoff;
+            if (request) {
+                ownership.handoff = true;
+                console.log('ok - ready to be replaced');
+            }
+
+            await within(this.timing.heartbeat, 'update', ownership.beat());
+
+            if (ownership.replaced) console.log('ok - replaced by another invocation');
+            if (changed()) console.log('ok - the Layer was changed, finishing');
+            if (ownership.replaced || changed()) controller.abort();
+        })];
+
+        try {
+            const video = env.INCLUDE_VIDEO ? await this.video(api, ownership) : undefined;
+
+            await this.refresh(env, api, session, ownership, video);
+
+            if (!env.DJI_WEBSOCKET) return;
+
+            stop.push(every(() => this.timing.refresh, 'refresh', async () => {
+                if (ownership.active) await this.refresh(env, api, session, ownership, video);
+            }));
+
+            if (video) {
+                stop.push(every(() => this.timing.video, 'video', async () => {
+                    await this.reconcile(session, ownership, video);
+                }));
+            }
+
+            await this.stream(env, api, session, ownership, controller.signal, video);
+        } finally {
+            clearTimeout(timer);
+            await Promise.all(stop.map(async (fn) => fn()));
+        }
+    }
+
+    async control(): Promise<void> {
+        const env = await this.env(InputSchema);
+        const layer = await this.fetchLayer();
+        const end = this.end ?? Date.now() + layer.timeout * 1000;
+
+        let original: string | undefined;
+        let latest: string | undefined;
+
+        const ownership = new Ownership({
+            settle: this.timing.settle,
+            stale: this.timing.stale,
+            read: async () => {
+                const { enabled, task, permissions, connection, incoming } = validate(LiveLayer, await this.fetch(`/api/layer/${layer.id}`), 'CloudTAK');
+
+                latest = JSON.stringify([enabled, task, permissions, connection, incoming.environment, incoming.config]);
+                original ??= latest;
+
+                return incoming.ephemeral;
+            },
+            write: async (lock) => this.setEphemeral(lock)
+        });
+
+        if (!await ownership.claim()) {
+            console.log('ok - another invocation is streaming');
+            return;
+        }
+
+        try {
+            await this.track(env, ownership, () => latest !== original, end);
+        } finally {
+            try {
+                await ownership.release();
+            } catch (err) {
+                console.error('not ok - release:', err instanceof Error ? err.message : err);
+            }
         }
     }
 }
 
+type LambdaContext = { getRemainingTimeInMillis: () => number };
+
 await local(await Task.init(import.meta.url), import.meta.url);
-export async function handler(event: Event = {}): ReturnType<typeof internal> {
-    return internal(new Task(import.meta.url), event);
+export async function handler(event: Event = {}, context?: LambdaContext): ReturnType<typeof internal> {
+    const task = new Task(import.meta.url);
+    if (context) task.end = Date.now() + context.getRemainingTimeInMillis();
+
+    return internal(task, event, context);
 }

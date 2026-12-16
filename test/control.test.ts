@@ -24,7 +24,13 @@ type Mock = {
     converters: Array<Record<string, unknown>>;
     /** Stream converter methods refused as if the plan did not include them */
     refused: string[];
+    /** Store the converter but fail its creation, as FlightHub does if it cannot be started */
+    broken: boolean;
+    /** Do not answer pings */
+    silent: boolean;
     writes: Array<{ method: string; url: string; project: string | undefined; body: unknown }>;
+    /** Terminate every web socket */
+    disconnect: () => void;
     close: () => Promise<void>;
 };
 
@@ -162,6 +168,8 @@ class Leases {
     items: TestLease[];
     requests: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
     secure = false;
+    /** Paths that the Media Server is receiving */
+    live: Set<string> = new Set();
 
     constructor(items: TestLease[] = []) {
         this.items = items;
@@ -211,7 +219,10 @@ async function mock(): Promise<Mock> {
         sockets: [],
         converters: [],
         refused: [],
+        broken: false,
+        silent: false,
         writes: [],
+        disconnect: () => {},
         close: async () => {}
     };
 
@@ -242,18 +253,24 @@ async function mock(): Promise<Mock> {
                 }
 
                 const id = url.pathname.split('/').pop();
+                const created = `created-${state.writes.length}`;
                 if (req.method === 'POST' && body) {
                     state.converters.push(converter({
-                        converter_id: 'created', converter_name: body.converter_name, sn: body.sn,
+                        converter_id: created, converter_name: body.converter_name, sn: body.sn,
                         camera: body.camera_index, bypass_option: body.schema_option
                     }));
                 } else if (req.method === 'DELETE') {
                     state.converters = state.converters.filter((c) => c.converter_id !== id);
                 }
 
+                if (req.method === 'POST' && state.broken) {
+                    json(200, { code: 213025, message: 'createBaseVolcConverter fail: ' });
+                    return;
+                }
+
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify(req.method === 'POST'
-                    ? { code: 0, message: '', data: { converter_id: 'created' } }
+                    ? { code: 0, message: '', data: { converter_id: created } }
                     : { code: 0, message: '' }));
             });
             return;
@@ -459,7 +476,7 @@ async function mock(): Promise<Mock> {
         socket.on('message', (raw) => {
             const text = Buffer.isBuffer(raw) ? raw.toString() : '';
             if (text === 'ping') {
-                socket.send('pong');
+                if (!state.silent) socket.send('pong');
                 return;
             }
 
@@ -494,47 +511,79 @@ async function mock(): Promise<Mock> {
 
     await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
     state.base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    state.disconnect = () => { for (const client of wss.clients) client.terminate(); };
     state.close = () => new Promise((resolve) => { wss.close(); server.close(() => { resolve(); }); });
 
     return state;
 }
 
-async function run(api: Mock, environment: Record<string, unknown>, leases = new Leases(), permissions = ['video:*']) {
-    const task = await Task.init();
+type Store = { ephemeral: Record<string, unknown>; environment?: Record<string, unknown>; writes: Array<Record<string, unknown>> };
 
-    const layer = {
-        id: 1,
-        connection: 1,
-        task: 'etl-dji-flight-hub-v1.0.0',
-        permissions,
-        incoming: {
-            environment: {
-                DJI_ORG_KEY: 'org-key',
-                DJI_API_URL: api.base,
-                DJI_WEBSOCKET: false,
-                INCLUDE_PINS: false,
-                INCLUDE_VIDEO: false,
-                ...environment
-            },
-            ephemeral: {}
-        }
+type Options = {
+    store?: Store;
+    /** Milliseconds until the invocation is terminated */
+    lifetime?: number;
+    timing?: Partial<InstanceType<typeof Task>['timing']>;
+};
+
+async function run(
+    api: Mock,
+    environment: Record<string, unknown>,
+    leases = new Leases(),
+    permissions = ['video:*'],
+    opts: Options = {}
+) {
+    const task = new Task(import.meta.url);
+    const store = opts.store ?? { ephemeral: {}, writes: [] };
+
+    task.end = Date.now() + (opts.lifetime ?? 2200);
+    Object.assign(task.timing, { settle: 5, margin: 100, heartbeat: 100, handoff: 50, ...opts.timing });
+
+    store.environment ??= {
+        DJI_ORG_KEY: 'org-key',
+        DJI_API_URL: api.base,
+        DJI_WEBSOCKET: false,
+        INCLUDE_PINS: false,
+        INCLUDE_VIDEO: false,
+        ...environment
     };
 
+    const layer = () => structuredClone({
+        id: 1,
+        connection: 1,
+        enabled: true,
+        timeout: 900,
+        task: 'etl-dji-flight-hub-v1.0.0',
+        permissions,
+        incoming: { environment: store.environment, ephemeral: store.ephemeral }
+    });
+
+    const own = layer();
     // @ts-expect-error partial layer for testing
-    task.fetchLayer = async () => layer;
+    task.fetchLayer = async () => own;
     // @ts-expect-error private in base
-    task.layer = layer;
-    task.fetch = leases.fetch;
+    task.layer = own;
+    task.setEphemeral = async (value) => {
+        store.ephemeral = structuredClone(value);
+        store.writes.push(store.ephemeral);
+    };
+    task.fetch = async (url, init) => {
+        if (String(url) === '/api/layer/1') return layer();
+        return leases.fetch(url, init);
+    };
+    task.playable = async (hls) => leases.live.has(hls.split('/').at(-2)!);
 
     const submitted: FeatureCollection[] = [];
+    const times: number[] = [];
     task.submit = async (fc: FeatureCollection) => {
         submitted.push(structuredClone(fc));
+        times.push(Date.now());
         return true;
     };
 
     await task.control();
 
-    return { submitted };
+    return { submitted, times, store };
 }
 
 function find(fc: FeatureCollection, sn: string) {
@@ -711,7 +760,7 @@ test('control - streams live telemetry over the web socket', async () => {
     const api = await mock();
 
     try {
-        const { submitted } = await run(api, { DJI_WEBSOCKET: true, STREAM_DURATION: 2, STREAM_INTERVAL: 1 });
+        const { submitted } = await run(api, { DJI_WEBSOCKET: true, STREAM_INTERVAL: 1 });
 
         assert.equal(api.sockets.length, 1);
         assert.equal(api.sockets[0].token, 'org-key');
@@ -787,7 +836,7 @@ test('control - streaming honours device class filters', async () => {
 
     try {
         const { submitted } = await run(api, {
-            DJI_WEBSOCKET: true, STREAM_DURATION: 1, STREAM_INTERVAL: 1,
+            DJI_WEBSOCKET: true, STREAM_INTERVAL: 1,
             INCLUDE_CONTROLLERS: false, INCLUDE_DOCKS: false
         });
 
@@ -890,12 +939,20 @@ test('video - disabled', async () => {
     }
 });
 
-test('video - creates a lease & converter for online aircraft', async () => {
+const name = (sn: string) => `cloudtak-1-${sn}`;
+const hls = (path: string) => ({ url: `https://${MEDIA}:9997/stream/${path}/index.m3u8` });
+const summary = (api: Mock) => api.writes.map((w) => `${w.method} ${w.url.replace('/openapi/v2.0', '')}`);
+
+function pushing(converter_id: string, sn: string, camera: string, path: string, props: Record<string, unknown> = {}) {
+    return converter({ converter_id, converter_name: name(sn), sn, camera, bypass_option: { url: `rtmp://${MEDIA}:1935/${path}` }, ...props });
+}
+
+test('video - creates & enables a converter, attaching it once the stream plays', async () => {
     const api = await mock();
     const leases = new Leases();
 
     try {
-        const { submitted } = await run(api, VIDEO, leases);
+        const first = await run(api, VIDEO, leases);
 
         assert.deepEqual(leases.requests.filter((r) => r.method !== 'GET'), [{
             method: 'POST',
@@ -908,67 +965,122 @@ test('video - creates a lease & converter for online aircraft', async () => {
             url: '/openapi/v2.0/live-stream/converter',
             project: PROJECT_A,
             body: {
-                converter_name: `cloudtak-1-${DOCK_DRONE.sn}`, sn: DOCK_DRONE.sn, camera_index: '81-0-0',
+                converter_name: name(DOCK_DRONE.sn), sn: DOCK_DRONE.sn, camera_index: '81-0-0',
                 schema: 'rtmp', schema_option: { url: `rtmp://${MEDIA}:1935/new-path` }
             }
+        }, {
+            method: 'PUT', url: '/openapi/v2.0/live-stream/converter/created-1', project: PROJECT_A, body: { auto_push_stream: true }
         }]);
 
-        assert.deepEqual(find(submitted[0], DOCK_DRONE.sn).properties.video, { url: `https://${MEDIA}:9997/stream/new-path/index.m3u8` });
+        assert.equal(find(first.submitted[0], DOCK_DRONE.sn).properties.video, undefined);
+
+        // The next owner of the Layer continues without repeating any of it
+        leases.live.add('new-path');
+        const second = await run(api, VIDEO, leases, undefined, { store: first.store });
+
+        assert.deepEqual(find(second.submitted[0], DOCK_DRONE.sn).properties.video, hls('new-path'));
         // The Thing Model of an aircraft flown from a Remote Controller has no payload index
-        assert.equal(find(submitted[0], RC_DRONE.sn).properties.video, undefined);
+        assert.equal(find(second.submitted[0], RC_DRONE.sn).properties.video, undefined);
+        assert.equal(api.writes.length, 2);
+        assert.equal(leases.items.length, 1);
     } finally {
         await api.close();
     }
 });
 
-test('video - provisions from the telemetry stream once', async () => {
+test('video - provisions from the telemetry stream', async () => {
     const api = await mock();
     const leases = new Leases([testLease(1, DOCK_DRONE.sn, 20)]);
-    api.converters = [converter({
-        converter_id: 'dock', converter_name: `cloudtak-1-${DOCK_DRONE.sn}`, sn: DOCK_DRONE.sn, camera: '81-0-0',
-        bypass_option: { url: `rtmp://${MEDIA}:1935/path-1` }
-    })];
+    leases.live = new Set(['path-1', 'new-path']);
+    api.converters = [pushing('dock', DOCK_DRONE.sn, '81-0-0', 'path-1')];
 
     try {
-        const { submitted } = await run(api, { ...VIDEO, DJI_WEBSOCKET: true, STREAM_DURATION: 2, STREAM_INTERVAL: 1 }, leases);
+        const { submitted } = await run(api, { ...VIDEO, DJI_WEBSOCKET: true, STREAM_INTERVAL: 1 }, leases, undefined, { timing: { video: 100 } });
 
-        assert.deepEqual(api.writes.map((w) => [w.method, (w.body as Record<string, unknown>).camera_index, w.project]), [['POST', '88-0-0', PROJECT_B]]);
+        assert.deepEqual(api.writes.map((w) => [w.method, w.project]), [['POST', PROJECT_B], ['PUT', PROJECT_B]]);
+        assert.equal((api.writes[0].body as Record<string, unknown>).camera_index, '88-0-0');
 
         const live = submitted.slice(1).flatMap((fc) => fc.features);
         const drones = live.filter((f) => f.id === `dji-${RC_DRONE.sn}`);
-        assert.equal(drones.length, 2);
-        for (const drone of drones) {
-            assert.deepEqual(drone.properties.video, { url: `https://${MEDIA}:9997/stream/new-path/index.m3u8` });
-        }
+        assert.deepEqual(drones.at(-1)?.properties.video, hls('new-path'));
         assert.equal(live.find((f) => f.id === `dji-${RC_DRONE.sn}-rng`)?.properties.video, undefined);
     } finally {
         await api.close();
     }
 });
 
-test('video - reuses an existing lease & converter', async () => {
+test('video - a stream that plays is never modified', async () => {
     const api = await mock();
-    const leases = new Leases([testLease(1, DOCK_DRONE.sn, 20), testLease(2, RC_DRONE.sn, 20)]);
+    // Duplicate leases, the converter pushing to the one that is not preferred, & a camera that is no longer reported
+    const leases = new Leases([testLease(1, DOCK_DRONE.sn, 20), testLease(2, DOCK_DRONE.sn, 20), testLease(3, RC_DRONE.sn, 20)]);
+    leases.live = new Set(['path-2', 'path-3']);
     api.converters = [
-        converter({
-            converter_id: 'dock', converter_name: `cloudtak-1-${DOCK_DRONE.sn}`, sn: DOCK_DRONE.sn, camera: '81-0-0',
-            bypass_option: { url: `rtmp://${MEDIA}:1935/path-1` }
-        }),
-        converter({
-            converter_id: 'rc', converter_name: `cloudtak-1-${RC_DRONE.sn}`, sn: RC_DRONE.sn, camera: '88-0-0',
-            bypass_option: { url: `rtmp://${MEDIA}:1935/path-2` }, auto_push_stream: false
-        })
+        pushing('dock', DOCK_DRONE.sn, '99-0-0', 'path-2', { state: 'initialized' }),
+        pushing('rc', RC_DRONE.sn, '88-0-0', 'path-3', { auto_push_stream: false })
     ];
 
     try {
-        const { submitted } = await run(api, VIDEO, leases);
+        const { submitted } = await run(api, { ...VIDEO, DJI_WEBSOCKET: true, STREAM_INTERVAL: 1 }, leases, undefined, { timing: { video: 50, stuck: 1 } });
 
+        assert.equal(api.writes.length, 0);
         assert.ok(leases.requests.every((r) => r.method === 'GET'));
-        assert.deepEqual(api.writes, [{
-            method: 'PUT', url: '/openapi/v2.0/live-stream/converter/rc', project: PROJECT_B, body: { auto_push_stream: true }
-        }]);
-        assert.deepEqual(find(submitted[0], DOCK_DRONE.sn).properties.video, { url: `https://${MEDIA}:9997/stream/path-1/index.m3u8` });
-        assert.deepEqual(find(submitted[0], RC_DRONE.sn).properties.video, { url: `https://${MEDIA}:9997/stream/path-2/index.m3u8` });
+        assert.deepEqual(find(submitted[0], DOCK_DRONE.sn).properties.video, hls('path-2'));
+        assert.deepEqual(find(submitted[0], RC_DRONE.sn).properties.video, hls('path-3'));
+    } finally {
+        await api.close();
+    }
+});
+
+test('video - falls back to the converter state if the stream cannot be checked', async () => {
+    const api = await mock();
+    const leases = new Leases([testLease(1, DOCK_DRONE.sn, 20)]);
+    const { VideoStreams } = await import('../lib/video.js');
+    const { DJIApi } = await import('../lib/dji-api.js');
+
+    try {
+        for (const state of ['running', 'initialized']) {
+            api.converters = [pushing('dock', DOCK_DRONE.sn, '81-0-0', 'path-1', { state })];
+
+            const video = new VideoStreams({
+                api: new DJIApi({ url: api.base, version: 'v2.0', key: 'org-key', unsafe: true }),
+                fetch: leases.fetch, playable: async () => undefined, connection: 1, layer: 1, state: {}
+            });
+            video.observe({ device_class: 'drone', device: { ...DOCK_DRONE, camera_list: undefined }, project: { uuid: PROJECT_A } }, {});
+            await video.reconcile(undefined, undefined);
+
+            assert.equal(video.url(DOCK_DRONE.sn), state === 'running' ? hls('path-1').url : undefined);
+        }
+    } finally {
+        await api.close();
+    }
+});
+
+test('video - recovers a converter that FlightHub failed to start, backing off', async () => {
+    const api = await mock();
+    api.broken = true;
+    const leases = new Leases();
+
+    try {
+        const { submitted, store } = await run(
+            api, { ...VIDEO, DJI_PROJECTS: [{ ProjectUUID: PROJECT_A }], DJI_WEBSOCKET: true }, leases, undefined,
+            { timing: { video: 20, stuck: 300 } }
+        );
+
+        // Created, adopted & enabled, then replaced after 300ms, 300ms and 600ms
+        const calls = summary(api);
+        assert.deepEqual(calls.slice(0, 4), [
+            'POST /live-stream/converter',
+            'PUT /live-stream/converter/created-1',
+            'DELETE /stream-converters/created-1',
+            'POST /live-stream/converter'
+        ]);
+        const creates = calls.filter((call) => call.startsWith('POST')).length;
+        assert.ok(creates >= 2 && creates <= 4, `expected creation to back off, got ${creates}`);
+        assert.equal(leases.items.length, 1);
+
+        const video = (store.ephemeral.video as Record<string, { attempts: number }>)[DOCK_DRONE.sn];
+        assert.equal(video.attempts, creates);
+        assert.ok(submitted.flatMap((fc) => fc.features).every((f) => f.properties.video === undefined));
     } finally {
         await api.close();
     }
@@ -977,10 +1089,7 @@ test('video - reuses an existing lease & converter', async () => {
 test('video - renews expiring leases of offline aircraft & keeps their channel', async () => {
     const api = await mock();
     const leases = new Leases([testLease(1, OFFLINE_DRONE.sn, 1, 'Blue')]);
-    api.converters = [converter({
-        converter_id: 'off', converter_name: `cloudtak-1-${OFFLINE_DRONE.sn}`, sn: OFFLINE_DRONE.sn, camera: '89-0-0',
-        bypass_option: { url: `rtmp://${MEDIA}:1935/path-1` }
-    })];
+    api.converters = [pushing('off', OFFLINE_DRONE.sn, '89-0-0', 'path-1')];
 
     try {
         await run(api, VIDEO, leases);
@@ -998,19 +1107,17 @@ test('video - replaces outdated converters, deletes those of removed aircraft & 
     const leases = new Leases([testLease(1, DOCK_DRONE.sn, 20), testLease(2, 'REMOVED', 20)]);
     const other = converter({ converter_id: 'other', converter_name: 'cloudtak-1-ELSEWHERE', sn: 'ELSEWHERE', camera: '88-0-0', bypass_option: { url: 'rtmp://other.example.com/x' } });
     api.converters = [
-        converter({ converter_id: 'old', converter_name: `cloudtak-1-${DOCK_DRONE.sn}`, sn: DOCK_DRONE.sn, camera: '81-0-0', bypass_option: { url: `rtmp://${MEDIA}:1935/deleted-lease` } }),
-        converter({ converter_id: 'removed', converter_name: 'cloudtak-1-REMOVED', sn: 'REMOVED', camera: '88-0-0', bypass_option: { url: `rtmp://${MEDIA}:1935/path-2` } }),
+        pushing('old', DOCK_DRONE.sn, '81-0-0', 'deleted-lease'),
+        pushing('removed', 'REMOVED', '88-0-0', 'path-2'),
         other
     ];
 
     try {
-        await run(api, VIDEO, leases);
+        const { store } = await run(api, VIDEO, leases);
+        assert.deepEqual(summary(api), ['DELETE /stream-converters/removed', 'DELETE /stream-converters/old']);
 
-        assert.deepEqual(api.writes.map((w) => `${w.method} ${w.url}`), [
-            'DELETE /openapi/v2.0/stream-converters/removed',
-            'DELETE /openapi/v2.0/stream-converters/old',
-            'POST /openapi/v2.0/live-stream/converter'
-        ]);
+        await run(api, VIDEO, leases, undefined, { store });
+        assert.deepEqual(summary(api).slice(2), ['POST /live-stream/converter', 'PUT /live-stream/converter/created-3']);
         assert.ok(api.converters.includes(other));
     } finally {
         await api.close();
@@ -1019,11 +1126,10 @@ test('video - replaces outdated converters, deletes those of removed aircraft & 
 
 test('video - a failure still submits the aircraft', async () => {
     const api = await mock();
-    const name = `cloudtak-1-${DOCK_DRONE.sn}`;
 
     try {
         // Converter of the same Layer ID in another deployment
-        api.converters = [converter({ converter_id: 'prod', converter_name: name, sn: DOCK_DRONE.sn, camera: '81-0-0', bypass_option: { url: 'rtmp://other.example.com/x' } })];
+        api.converters = [pushing('prod', DOCK_DRONE.sn, '81-0-0', 'x', { bypass_option: { url: 'rtmp://other.example.com/x' } })];
         const conflict = await run(api, VIDEO);
         assert.equal(find(conflict.submitted[0], DOCK_DRONE.sn).properties.video, undefined);
 
@@ -1051,17 +1157,20 @@ test('video - an account without stream converters still submits every device', 
         for (const refused of [['GET'], ['POST']]) {
             api.refused = refused;
             const leases = new Leases();
-            const { submitted } = await run(api, { INCLUDE_VIDEO: true, DJI_WEBSOCKET: true, STREAM_DURATION: 1, STREAM_INTERVAL: 1 }, leases);
+            const { submitted } = await run(
+                api, { INCLUDE_VIDEO: true, DJI_WEBSOCKET: true, STREAM_INTERVAL: 1 }, leases, undefined, { timing: { video: 50 } }
+            );
 
             assert.equal(submitted[0].features.length, 4);
             assert.ok(submitted.slice(1).flatMap((fc) => fc.features).some((f) => f.id === `dji-${RC_DRONE.sn}`));
             assert.ok(submitted.flatMap((fc) => fc.features).every((f) => f.properties.video === undefined));
 
             // No lease is created when the converters cannot be listed
-            if (refused.includes('GET')) assert.ok(leases.requests.every((r) => r.method === 'GET'));
+            if (refused.includes('GET')) assert.equal(leases.requests.length, 0);
         }
 
-        // One attempt per aircraft, not one per stream interval
+        assert.equal(api.requests.filter((r) => r.url.endsWith('/stream-converters')).length > 2, true);
+        // A refusal is not repeated on every pass
         assert.deepEqual(api.writes.map((w) => (w.body as Record<string, unknown>).sn), [DOCK_DRONE.sn, RC_DRONE.sn]);
     } finally {
         await api.close();
@@ -1078,6 +1187,166 @@ test('video - skipped without the video permission', async () => {
         assert.equal(submitted[0].features.length, 4);
         assert.equal(leases.requests.length, 0);
         assert.equal(api.writes.length, 0);
+    } finally {
+        await api.close();
+    }
+});
+
+const STREAM = { DJI_WEBSOCKET: true, STREAM_INTERVAL: 1 };
+
+function lock(props: Record<string, unknown>) {
+    return { owner: 'other', heartbeat: Date.now(), handoff: false, connected: true, video: {}, ...props };
+}
+
+test('ownership - exits while another invocation is streaming', async () => {
+    const api = await mock();
+
+    try {
+        const store: Store = { ephemeral: lock({}), writes: [] };
+        const { submitted } = await run(api, STREAM, undefined, undefined, { store });
+
+        assert.equal(submitted.length, 0);
+        assert.equal(api.requests.length, 0);
+        assert.equal(api.sockets.length, 0);
+        assert.equal(store.writes.length, 0);
+    } finally {
+        await api.close();
+    }
+});
+
+test('ownership - replaces an owner that died, released or left an unknown store', async () => {
+    const api = await mock();
+
+    try {
+        for (const ephemeral of [lock({ heartbeat: Date.now() - 31000 }), lock({ owner: '' }), lock({ handoff: true }), { unrelated: true }]) {
+            const store: Store = { ephemeral, writes: [] };
+            const { submitted } = await run(api, {}, undefined, undefined, { store });
+
+            assert.equal(submitted.length, 1);
+            assert.equal(store.ephemeral.owner, '');
+        }
+    } finally {
+        await api.close();
+    }
+});
+
+test('ownership - one of several simultaneous invocations streams', async () => {
+    const api = await mock();
+
+    try {
+        const store: Store = { ephemeral: {}, writes: [] };
+        const runs = await Promise.all([1, 2, 3, 4, 5].map(async () => run(api, STREAM, undefined, undefined, { store, timing: { settle: 100 } })));
+
+        assert.equal(runs.filter((r) => r.submitted.length > 0).length, 1);
+        assert.equal(api.sockets.length, 1);
+    } finally {
+        await api.close();
+    }
+});
+
+test('ownership - hands over without a gap & leaves video to the successor', async () => {
+    const api = await mock();
+    // Telemetry every 100ms
+    api.osd = Array.from({ length: 60 }, (_, i) => ({ sn: RC_DRONE.sn, host: DRONE_OSD, to: ['org', PROJECT_B], delay: 50 + i * 100 }));
+    const leases = new Leases([testLease(1, RC_DRONE.sn, 20)]);
+    leases.live.add('path-1');
+    api.converters = [pushing('rc', RC_DRONE.sn, '88-0-0', 'path-1')];
+
+    try {
+        const store: Store = { ephemeral: {}, writes: [] };
+        const started = Date.now();
+        const invoke = async () => run(api, { ...STREAM, ...VIDEO, DJI_PROJECTS: [{ ProjectUUID: PROJECT_B }] }, leases, undefined, { store, lifetime: 4000, timing: { margin: 1000, video: 100, stuck: 1 } });
+
+        const runs = [invoke()];
+        for (let i = 0; i < 12; i++) {
+            await new Promise((resolve) => { setTimeout(resolve, 250); });
+            runs.push(invoke());
+        }
+
+        const owners = (await Promise.all(runs)).filter((r) => r.submitted.length > 0);
+        assert.equal(owners.length, 2);
+        assert.equal(api.sockets.length, 2);
+
+        // The first finished because it was replaced, before its deadline 3s after it started
+        assert.ok(Math.max(...owners[0].times) - started < 3000);
+
+        const times = owners.flatMap((r) => r.times);
+        times.sort((a, b) => a - b);
+        const gap = Math.max(...times.slice(1).map((time, i) => time - times[i]));
+        assert.ok(gap < 1500, `expected no gap in submissions, got ${gap}ms`);
+
+        const drones = owners.flatMap((r) => r.submitted).flatMap((fc) => fc.features).filter((f) => f.id === `dji-${RC_DRONE.sn}`);
+        assert.ok(drones.length > 3);
+        for (const drone of drones) assert.deepEqual(drone.properties.video, hls('path-1'));
+        assert.equal(api.writes.length, 0);
+    } finally {
+        await api.close();
+    }
+});
+
+test('ownership - finishes when the Layer is changed', async () => {
+    const api = await mock();
+
+    try {
+        const store: Store = { ephemeral: {}, writes: [] };
+        const started = Date.now();
+        const running = run(api, STREAM, undefined, undefined, { store, lifetime: 10000 });
+
+        await new Promise((resolve) => { setTimeout(resolve, 500); });
+        store.environment = { ...store.environment, DEBUG: true };
+        await running;
+
+        assert.ok(Date.now() - started < 3000);
+        assert.equal(store.ephemeral.owner, '');
+    } finally {
+        await api.close();
+    }
+});
+
+test('stream - reconnects when the socket is closed', async () => {
+    const api = await mock();
+
+    try {
+        const running = run(api, STREAM, undefined, undefined, { lifetime: 4000, timing: { reconnect: 50 } });
+
+        await new Promise((resolve) => { setTimeout(resolve, 1000); });
+        assert.equal(api.sockets.length, 1);
+        api.disconnect();
+
+        const { submitted } = await running;
+        assert.equal(api.sockets.length, 2);
+        assert.ok(submitted.length > 2);
+    } finally {
+        await api.close();
+    }
+});
+
+test('stream - refreshes the devices while streaming', async () => {
+    const api = await mock();
+
+    try {
+        const { submitted } = await run(api, STREAM, undefined, undefined, { timing: { refresh: 600 } });
+
+        assert.ok(api.requests.filter((r) => r.url.includes('/project?')).length >= 3);
+        assert.ok(submitted.filter((fc) => fc.features.some((f) => f.id === `dji-${DOCK.sn}`)).length >= 3);
+        assert.equal(api.sockets.length, 1);
+    } finally {
+        await api.close();
+    }
+});
+
+test('stream - gives up on a socket that stops responding', async () => {
+    const api = await mock();
+    api.silent = true;
+    api.osd = [];
+    const { DJISocket } = await import('../lib/dji-socket.js');
+
+    try {
+        const started = Date.now();
+        const socket = new DJISocket({ url: api.base, key: 'org-key', organization: 'org', ping: 0.1 });
+        await socket.stream({ signal: new AbortController().signal, onTelemetry: () => {} });
+
+        assert.ok(Date.now() - started < 2000);
     } finally {
         await api.close();
     }

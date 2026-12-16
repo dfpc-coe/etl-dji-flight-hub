@@ -12,6 +12,18 @@
 
 ### Pending Release
 
+### v1.12.0
+
+- :tada: A single invocation owns the Layer at a time and streams until shortly before the Layer timeout, handing over to the next without a gap. Existing Layers should set their timeout to 900 seconds
+- :tada: Reconnect the web socket if it is closed or stops responding, and refresh Projects, devices & pins every minute while streaming
+- :rocket: Default to a 10 second schedule & 900 second timeout - invocations exit immediately while another is streaming
+- :rocket: Remove `STREAM_DURATION`, the stream lasts as long as the Layer timeout allows
+- :rocket: Only attach video to an aircraft while its stream can be played
+- :bug: Fix overlapping invocations creating duplicate video leases and replacing the stream converter of each other
+- :bug: Fix a stream converter that FlightHub 2 stored but failed to start being treated as working - it is enabled, then replaced with an increasing delay
+- :bug: Enable stream converters after creating them, as documented by DJI
+- :white_check_mark: Add tests for ownership, handover, reconnection & video recovery
+
 ### v1.11.0
 
 - :tada: Add `INCLUDE_VIDEO` (enabled by default) to attach the live video of online aircraft via a FlightHub 2 stream converter & CloudTAK video lease
