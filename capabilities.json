@@ -11,6 +11,11 @@
             "resource": "feature:*",
             "required": true,
             "description": "DJI FlightHub 2 posts UAS positions to the map"
+        },
+        {
+            "resource": "video:*",
+            "required": false,
+            "description": "Creates and maintains video leases so live aircraft video is available in CloudTAK - without it aircraft are submitted without video"
         }
     ],
     "invocations": {

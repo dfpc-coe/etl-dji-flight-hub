@@ -86,6 +86,26 @@ const DeviceList = Type.Object({
     list: Type.Optional(Type.Array(DevicePair))
 }, { additionalProperties: true });
 
+/**
+ * Pushes the live stream of a camera to an RTMP URL while the aircraft is online
+ */
+export const StreamConverter = Type.Object({
+    converter_id: Type.String(),
+    converter_name: Type.Optional(Type.String()),
+    sn: Type.Optional(Type.String()),
+    camera: Type.Optional(Type.String()),
+    auto_push_stream: Type.Optional(Type.Boolean()),
+    bypass_option: Type.Optional(Type.Object({
+        url: Type.Optional(Type.String())
+    }, { additionalProperties: true }))
+}, { additionalProperties: true });
+
+const StreamConverterList = Type.Object({
+    list: Type.Optional(Type.Array(StreamConverter))
+}, { additionalProperties: true });
+
+const Empty = Type.Object({}, { additionalProperties: true });
+
 const ProjectList = Type.Object({
     list: Type.Optional(Type.Array(Project))
 }, { additionalProperties: true });
@@ -116,7 +136,7 @@ export const LaserStates = ['normal', 'too_close', 'too_far', 'no_signal'];
 /**
  * Strictly type an API response, applying defaults & converting scalar types
  */
-export function validate<T extends TSchema>(schema: T, body: unknown): Static<T> {
+export function validate<T extends TSchema>(schema: T, body: unknown, source = 'FlightHub'): Static<T> {
     Value.Default(schema, body);
     Value.Clean(schema, body);
     Value.Convert(schema, body);
@@ -124,7 +144,7 @@ export function validate<T extends TSchema>(schema: T, body: unknown): Static<T>
     if (Value.Check(schema, body)) return body;
 
     const error = Value.Errors(schema, body).First();
-    throw new Error(`Unexpected FlightHub response: ${error?.path} ${error?.message}`);
+    throw new Error(`Unexpected ${source} response: ${error?.path} ${error?.message}`);
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -197,6 +217,16 @@ export function payloads(state: Static<typeof DeviceState>): Static<typeof Camer
     }
 
     return found.concat(state.cameras ?? []);
+}
+
+/**
+ * Payload indexes (`88-0-0`) which identify the cameras of an aircraft
+ */
+export function cameraIndexes(state: Static<typeof DeviceState>): string[] {
+    const keys = Object.keys(state).filter((key) => /^\d+-\d+-\d+$/.test(key));
+    const cameras = (state.cameras ?? []).map((camera) => camera.payload_index).filter((index) => index !== undefined);
+
+    return Array.from(new Set([...keys, ...cameras]));
 }
 
 export type LaserTarget = {
@@ -278,10 +308,15 @@ export class DJIApi {
     }
 
     /**
-     * Perform an authenticated GET, unwrapping the standard `{ code, message, data }`
+     * Perform an authenticated request, unwrapping the standard `{ code, message, data }`
      * envelope. Paths outside the OpenAPI prefix (ie `/map/api/...`) are used verbatim
      */
-    async get<T extends TSchema>(path: string, schema: T, project?: string): Promise<Static<T>> {
+    async request<T extends TSchema>(
+        method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+        path: string,
+        schema: T,
+        opts: { project?: string, body?: Record<string, unknown> } = {}
+    ): Promise<Static<T>> {
         const prefix = path.startsWith('/map/') ? '' : `/openapi/${this.version}`;
         const url = new URL(`${this.url}${prefix}${path}`);
 
@@ -292,14 +327,18 @@ export class DJIApi {
             'Accept': 'application/json'
         };
 
-        if (project) headers['X-Project-Uuid'] = project;
+        if (opts.project) headers['X-Project-Uuid'] = opts.project;
+        if (opts.body) headers['Content-Type'] = 'application/json';
 
-        const res = await fetch(url, {
-            method: 'GET',
+        const init = {
+            method,
             headers,
+            body: opts.body ? JSON.stringify(opts.body) : undefined,
             // Local development escape hatch - node-safeurl blocks private hostnames by default
             safeUrlAllow: this.unsafe ? [url.origin] : undefined
-        });
+        };
+
+        const res = await fetch(url, init);
 
         const text = await res.text();
 
@@ -307,19 +346,23 @@ export class DJIApi {
         try {
             envelope = JSON.parse(text);
         } catch {
-            throw new Error(`FlightHub GET ${path} failed (${res.status}): ${text.slice(0, 200)}`);
+            throw new Error(`FlightHub ${method} ${path} failed (${res.status}): ${text.slice(0, 200)}`);
         }
 
         if (!isObject(envelope)) {
-            throw new Error(`FlightHub GET ${path} failed (${res.status}): ${text.slice(0, 200)}`);
+            throw new Error(`FlightHub ${method} ${path} failed (${res.status}): ${text.slice(0, 200)}`);
         }
 
         // Business errors are most often returned as a 200 with a non-zero code
         if (!res.ok || envelope.code !== 0) {
-            throw new Error(`FlightHub GET ${path} failed (${res.status}): ${display(envelope.code)} ${display(envelope.message)}`);
+            throw new Error(`FlightHub ${method} ${path} failed (${res.status}): ${display(envelope.code)} ${display(envelope.message)}`);
         }
 
         return validate(schema, stripNulls(envelope.data ?? {}));
+    }
+
+    async get<T extends TSchema>(path: string, schema: T, project?: string): Promise<Static<T>> {
+        return this.request('GET', path, schema, { project });
     }
 
     /**
@@ -370,7 +413,7 @@ export class DJIApi {
     ): Promise<Static<typeof Project> | undefined> {
         for (const project of projects) {
             try {
-                await this.get(`/project/device/${encodeURIComponent(sn)}`, Type.Object({}, { additionalProperties: true }), project.uuid);
+                await this.get(`/project/device/${encodeURIComponent(sn)}`, Empty, project.uuid);
                 return project;
             } catch {
                 continue;
@@ -386,6 +429,41 @@ export class DJIApi {
     async deviceState(sn: string, project: string): Promise<Static<typeof DeviceState> | undefined> {
         const data = await this.get(`/device/${encodeURIComponent(sn)}/state`, DeviceStateResponse, project);
         return data.device_state;
+    }
+
+    /**
+     * Every stream converter of the Organization - limited to 20 by FlightHub
+     */
+    async streamConverters(): Promise<Static<typeof StreamConverter>[]> {
+        const data = await this.get('/stream-converters', StreamConverterList);
+        return data.list ?? [];
+    }
+
+    async createStreamConverter(
+        project: string,
+        converter: { name: string, sn: string, camera: string, url: string }
+    ): Promise<void> {
+        await this.request('POST', '/live-stream/converter', Empty, {
+            project,
+            body: {
+                converter_name: converter.name,
+                sn: converter.sn,
+                camera_index: converter.camera,
+                schema: 'rtmp',
+                schema_option: { url: converter.url }
+            }
+        });
+    }
+
+    async enableStreamConverter(project: string, id: string): Promise<void> {
+        await this.request('PUT', `/live-stream/converter/${encodeURIComponent(id)}`, Empty, {
+            project,
+            body: { auto_push_stream: true }
+        });
+    }
+
+    async deleteStreamConverter(project: string, id: string): Promise<void> {
+        await this.request('DELETE', `/stream-converters/${encodeURIComponent(id)}`, Empty, { project });
     }
 
     /**

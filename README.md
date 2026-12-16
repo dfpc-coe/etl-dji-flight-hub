@@ -96,6 +96,45 @@ Project named in the message's `to` list.
 The stream is a near real-time feed with no history, so a device that is offline for the whole
 invocation produces nothing from it. The Thing Model snapshot still covers those devices.
 
+### Live Video
+
+With `INCLUDE_VIDEO` enabled (the default), the live video of each online aircraft is forwarded to the
+CloudTAK Media Server and its HLS URL is set as the `video` of the aircraft's CoT.
+
+FlightHub 2's own livestream route (`POST /openapi/v2.0/live-stream/start`) returns credentials for a vendor
+RTC SDK rather than a URL that TAK clients can play. A stream converter is used instead, which has FlightHub 2
+push the camera to an RTMP URL:
+
+| Step | Request | Purpose |
+| ---- | ------- | ------- |
+| 1 | `GET /api/connection/{connection}/video/lease` (CloudTAK) | Find the existing lease of each aircraft by `source_id` (serial number) |
+| 2 | `GET /openapi/{version}/stream-converters` | List the stream converters of the Organization |
+| 3 | `POST`, `PATCH` or `GET /api/connection/{connection}/video/lease` (CloudTAK) | Create, renew or retrieve the lease of the aircraft and its RTMP & HLS URLs |
+| 4 | `POST /openapi/{version}/live-stream/converter` | Create the converter `cloudtak-<layer>-<serial>` for the lease's RTMP URL |
+
+Steps 3 & 4 are made once per aircraft per invocation, and step 4 only if the converter does not already
+exist. The camera is the first payload index (ie `88-0-0`) the aircraft reports. Aircraft flown from a Remote
+Controller only report it on the telemetry stream, so `DJI_WEBSOCKET` must be enabled the first time one is seen.
+
+Leases last 24 hours and are renewed when less than 2 hours remain, including while the aircraft is offline, so
+that FlightHub 2 has somewhere to push as soon as it comes online.
+
+Video is best effort and never prevents locations from being submitted. If the FlightHub 2 plan does not support
+stream converters, the Layer does not have the `video:*` permission, or CloudTAK has no Media Server, the reason
+is logged and aircraft are submitted without video. It is attempted again on the next invocation.
+
+Note that:
+
+- **The Layer needs the `video:*` permission** and CloudTAK needs a Media Server which FlightHub 2 can reach
+  over RTMP (port 1935).
+- **Forwarding may consume the livestream minutes of the FlightHub 2 plan.** DJI does not document this.
+- **Disabling `INCLUDE_VIDEO` or deleting the Layer does not delete the converters.** Delete those named
+  `cloudtak-<layer>-*` in FlightHub 2 to stop forwarding. Converters of aircraft that have been removed from the
+  Organization are deleted automatically while the option is enabled.
+- **An Organization is limited to 20 converters**, shared with any created outside of this ETL.
+- **Leases are not password protected**, as CloudTAK does not return the credentials of a secure lease to a
+  Layer. Anyone who receives the aircraft's CoT has the stream path, which allows both viewing and publishing.
+
 ### Feature Mapping
 
 | Device | CoT Type | Callsign |
@@ -125,6 +164,7 @@ and in the feature metadata.
 | `lib/dji-api.ts` | `DJIApi` OpenAPI client (request envelope, Projects, device lists, Thing Model, Organization UUID), the DJI data model and telemetry utilities (mode names, payload & Laser Range Finder lookup) |
 | `lib/dji-api-markers.ts` | Map element groups: `markers()` fetch and `markerToFeature()` CoT mapping |
 | `lib/dji-socket.ts` | `DJISocket` client for the FlightHub 2 web socket - authentication, subscription, keepalive, acknowledgements, telemetry delivery |
+| `lib/video.ts` | `VideoStreams` - CloudTAK video leases and the FlightHub 2 stream converters that push to them |
 | `lib/features.ts` | Device state to CoT Features (`stateToFeatures()`), the output metadata schema and stream-only device classification |
 
 ## Configuration
@@ -140,6 +180,7 @@ and in the feature metadata.
 | `INCLUDE_OFFLINE` | Also request the state of devices reported as offline (default `false`) |
 | `INCLUDE_PINS` | Submit the map pins, lines & polygons of each Project (default `true`). See [Map Pins](#map-pins) |
 | `PINS_DISTRIBUTED_ONLY` | Only submit elements from groups distributed to Remote Controllers, skipping the Default group (default `false`) |
+| `INCLUDE_VIDEO` | Forward the live video of online aircraft to the CloudTAK Media Server and attach it to the aircraft (default `true`). See [Live Video](#live-video) |
 | `DJI_WEBSOCKET` | Stream live telemetry from the FlightHub 2 web socket after the Thing Model snapshot (default `true`). See [Live Telemetry Stream](#live-telemetry-stream) |
 | `STREAM_DURATION` | Seconds to hold the stream open per invocation (default `50`) |
 | `STREAM_INTERVAL` | Seconds between live submissions (default `2`) |
@@ -230,6 +271,10 @@ confirmed:
   `v0.1` & `v2.0`, with `{"code":200401,"message":"X-User-Token not found or empty"}`. Unknown paths return a 404
 - **Not confirmed**: The ETL has not been run against an Organization with devices. Response handling follows the
   documentation above and is covered by tests against a mock of the documented responses
+- **Confirmed**: Stream converters can be created, listed, updated & deleted on the US Public Cloud with an Organization
+  Key, although DJI's documentation tags creation as Private Cloud Only. The aircraft may be offline and the URL is not validated
+- **Not confirmed**: A converter pushing video from an aircraft that is online, including whether it starts by itself and whether
+  MediaMTX accepts it - [mediamtx#3301](https://github.com/bluenviron/mediamtx/issues/3301) reports a failure with FlightHub 2
 - **Assumed**: `gimbal_yaw` is relative to true north, as `attitude_head` is documented to be. If sensor cones are
   drawn relative to the nose of the aircraft this assumption is wrong
 - **Unknown**: Rate limits. Error `210429` (Operations too frequent) exists - lengthen the Layer schedule if it is logged

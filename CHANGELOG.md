@@ -12,6 +12,11 @@
 
 ### Pending Release
 
+### v1.11.0
+
+- :tada: Add `INCLUDE_VIDEO` (enabled by default) to attach the live video of online aircraft via a FlightHub 2 stream converter & CloudTAK video lease
+- :white_check_mark: Add tests for video leases & stream converters
+
 ### v1.10.0
 
 - :arrow_up: Update Core Dependencies

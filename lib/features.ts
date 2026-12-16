@@ -91,7 +91,8 @@ export function compass(degrees: number): number {
 export function stateToFeatures(
     tracked: Tracked,
     state: Static<typeof DeviceState>,
-    live = false
+    live = false,
+    video?: string
 ): Static<typeof Feature.InputFeature>[] {
     const { device, device_class, gateway, project } = tracked;
 
@@ -178,6 +179,7 @@ export function stateToFeatures(
     const features = [feat];
 
     if (device_class === 'drone') {
+        if (video) feat.properties.video = { url: video };
         if (state.horizontal_speed !== undefined) feat.properties.speed = state.horizontal_speed;
         if (state.attitude_head !== undefined) feat.properties.course = compass(state.attitude_head);
 

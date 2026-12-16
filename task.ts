@@ -9,6 +9,7 @@ import { DJISocket } from './lib/dji-socket.js';
 import type { Telemetry } from './lib/dji-socket.js';
 import { OutputSchema, inferTracked, stateToFeatures } from './lib/features.js';
 import type { Tracked } from './lib/features.js';
+import { VideoStreams } from './lib/video.js';
 
 /**
  * The Input Schema contains the environment object that will be requested via the CloudTAK UI
@@ -54,6 +55,10 @@ const InputSchema = Type.Object({
     'PINS_DISTRIBUTED_ONLY': Type.Boolean({
         default: false,
         description: 'Only submit pins from element groups that are distributed to Remote Controllers (App Shared & dji_app), skipping the Default group'
+    }),
+    'INCLUDE_VIDEO': Type.Boolean({
+        default: true,
+        description: 'Forward the live video of online aircraft to the CloudTAK Media Server & attach it to the aircraft - uses a FlightHub 2 stream converter per aircraft and may consume the livestream minutes of the plan'
     }),
     'DJI_WEBSOCKET': Type.Boolean({
         default: true,
@@ -129,9 +134,23 @@ export default class Task extends ETL {
      * Every device of the tracked Projects, from the Project device lists and the
      * Organization device list which is the only source of aircraft flown from a
      * Remote Controller
+     *
+     * `listed` is every serial number returned by FlightHub, whether or not it is
+     * tracked, or undefined if any of the lists could not be retrieved
      */
-    async devices(env: Env, api: DJIApi, projects: Static<typeof Project>[]): Promise<Tracked[]> {
+    async devices(
+        env: Env,
+        api: DJIApi,
+        projects: Static<typeof Project>[]
+    ): Promise<{ devices: Tracked[], listed: Set<string> | undefined }> {
         const tracked: Map<string, Tracked> = new Map();
+        const listed: Set<string> = new Set();
+        let complete = true;
+
+        const list = (pair: Static<typeof DevicePair>) => {
+            if (pair.gateway) listed.add(pair.gateway.sn);
+            if (pair.drone) listed.add(pair.drone.sn);
+        };
         const seen: Set<string> = new Set();
 
         const track = (pair: Static<typeof DevicePair>, project: Static<typeof Project>) => {
@@ -163,8 +182,12 @@ export default class Task extends ETL {
 
         for (const project of projects) {
             try {
-                for (const pair of await api.projectDevices(project.uuid)) track(pair, project);
+                for (const pair of await api.projectDevices(project.uuid)) {
+                    list(pair);
+                    track(pair, project);
+                }
             } catch (err) {
+                complete = false;
                 console.error(`not ok - project ${project.name || project.uuid}:`, err instanceof Error ? err.message : err);
             }
         }
@@ -173,6 +196,8 @@ export default class Task extends ETL {
         for (const device_model_class of ['drone', 'airport'] as const) {
             try {
                 for (const pair of await api.organizationDevices(device_model_class)) {
+                    list(pair);
+
                     const sn = pair.gateway?.sn || pair.drone?.sn;
                     if (!sn || seen.has(sn)) continue;
 
@@ -180,6 +205,7 @@ export default class Task extends ETL {
                     pending.push(pair);
                 }
             } catch (err) {
+                complete = false;
                 console.error(`not ok - organization ${device_model_class} devices:`, err instanceof Error ? err.message : err);
             }
         }
@@ -197,13 +223,13 @@ export default class Task extends ETL {
             }
         }
 
-        return Array.from(tracked.values());
+        return { devices: Array.from(tracked.values()), listed: complete ? listed : undefined };
     }
 
     /**
      * Thing Model snapshot of each device
      */
-    async snapshot(env: Env, api: DJIApi, tracked: Tracked[]): Promise<InputFeature[]> {
+    async snapshot(env: Env, api: DJIApi, tracked: Tracked[], video?: VideoStreams): Promise<InputFeature[]> {
         const features: InputFeature[] = [];
 
         const concurrency = 5;
@@ -211,7 +237,8 @@ export default class Task extends ETL {
             await Promise.all(tracked.slice(i, i + concurrency).map(async (entry) => {
                 try {
                     const state = await api.deviceState(entry.device.sn, entry.project.uuid);
-                    const feats = state ? stateToFeatures(entry, state) : [];
+                    const url = state && entry.device.device_online_status ? await video?.url(entry, state) : undefined;
+                    const feats = state ? stateToFeatures(entry, state, false, url) : [];
 
                     if (feats.length > 0) {
                         features.push(...feats);
@@ -225,6 +252,43 @@ export default class Task extends ETL {
         }
 
         return features;
+    }
+
+    /**
+     * Existing video leases & stream converters - a failure leaves the aircraft without video
+     */
+    async video(
+        api: DJIApi,
+        projects: Static<typeof Project>[],
+        devices: Tracked[],
+        listed: Set<string> | undefined
+    ): Promise<VideoStreams | undefined> {
+        try {
+            const layer = await this.fetchLayer();
+            if (layer.connection === null) throw new Error('Layer must belong to a Connection');
+
+            for (const scope of ['video:read', 'video:create', 'video:update']) {
+                if (await this.hasPermission(scope)) continue;
+                console.log(`ok - skipping video, the Layer does not have the ${scope} permission`);
+                return undefined;
+            }
+
+            const video = new VideoStreams({
+                api,
+                fetch: async (url, opts) => this.fetch(url, opts),
+                connection: layer.connection,
+                layer: layer.id
+            });
+
+            await video.load();
+            if (listed && projects.length > 0) await video.prune(listed, projects[0].uuid);
+            await video.renew(devices);
+
+            return video;
+        } catch (err) {
+            console.error('not ok - video:', err instanceof Error ? err.message : err);
+            return undefined;
+        }
     }
 
     /**
@@ -255,7 +319,13 @@ export default class Task extends ETL {
     /**
      * Submit live telemetry as it arrives until the stream duration elapses
      */
-    async stream(env: Env, api: DJIApi, projects: Static<typeof Project>[], known: Map<string, Tracked>): Promise<void> {
+    async stream(
+        env: Env,
+        api: DJIApi,
+        projects: Static<typeof Project>[],
+        known: Map<string, Tracked>,
+        video?: VideoStreams
+    ): Promise<void> {
         const byProject = new Map(projects.map((project) => [project.uuid, project]));
 
         const latest: Map<string, Static<typeof DeviceState>> = new Map();
@@ -294,7 +364,8 @@ export default class Task extends ETL {
                     const tracked = known.get(sn) ?? inferTracked(sn, state, projectOf.get(sn));
                     if (!this.included(env, tracked)) continue;
 
-                    features.push(...stateToFeatures(tracked, state, true));
+                    const url = await video?.url(tracked, state);
+                    features.push(...stateToFeatures(tracked, state, true, url));
                 }
 
                 dirty.clear();
@@ -344,11 +415,13 @@ export default class Task extends ETL {
         const projects = await this.projects(env, api);
         console.log(`ok - found ${projects.length} projects`);
 
-        const devices = await this.devices(env, api, projects);
+        const { devices, listed } = await this.devices(env, api, projects);
         const polled = devices.filter((entry) => env.INCLUDE_OFFLINE || entry.device.device_online_status);
         console.log(`ok - found ${devices.length} devices (${polled.length} polled)`);
 
-        const features = await this.snapshot(env, api, polled);
+        const video = env.INCLUDE_VIDEO ? await this.video(api, projects, devices, listed) : undefined;
+
+        const features = await this.snapshot(env, api, polled, video);
 
         if (env.INCLUDE_PINS) {
             const pins = await this.pins(env, api, projects);
@@ -359,7 +432,7 @@ export default class Task extends ETL {
         if (features.length > 0) await this.submitFeatures(env, features);
 
         if (env.DJI_WEBSOCKET) {
-            await this.stream(env, api, projects, new Map(devices.map((entry) => [entry.device.sn, entry])));
+            await this.stream(env, api, projects, new Map(devices.map((entry) => [entry.device.sn, entry])), video);
         }
     }
 }
