@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isSafeUrl } from '@tak-ps/node-safeurl';
 
 /**
  * FlightHub 2 web socket client
@@ -31,6 +32,8 @@ export type DJISocketOptions = {
     url: string;
     key: string;
     organization: string;
+    /** Skip the SSRF check of the socket host - local development only */
+    unsafe?: boolean;
     project?: string;
     codes?: string[];
     /** Seconds between keepalive pings */
@@ -71,6 +74,11 @@ export class DJISocket {
      */
     async stream(opts: StreamOptions): Promise<number> {
         if (opts.signal.aborted) return 0;
+
+        if (!this.opts.unsafe) {
+            const { safe, reason } = await isSafeUrl(new URL('/duplex/web', this.opts.url).toString());
+            if (!safe) throw new Error(`Blocked URL: ${reason ?? 'unsafe'}`);
+        }
 
         const ws = new WebSocket(DJISocket.url(this.opts.url, this.opts.key));
 

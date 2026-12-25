@@ -1343,7 +1343,7 @@ test('stream - gives up on a socket that stops responding', async () => {
 
     try {
         const started = Date.now();
-        const socket = new DJISocket({ url: api.base, key: 'org-key', organization: 'org', ping: 0.1 });
+        const socket = new DJISocket({ url: api.base, key: 'org-key', organization: 'org', ping: 0.1, unsafe: true });
         await socket.stream({ signal: new AbortController().signal, onTelemetry: () => {} });
 
         assert.ok(Date.now() - started < 2000);

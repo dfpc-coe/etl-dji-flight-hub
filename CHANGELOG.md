@@ -12,6 +12,12 @@
 
 ### Pending Release
 
+### v1.13.0 - 2026-12-25
+
+- :bug: The telemetry web socket connected to its configured host without the SSRF check the REST API calls already had
+- :arrow_up: Update `@tak-ps/node-safeurl` to v1.11.0 - guards the connect address against DNS rebinding and drops credential headers on a cross-origin redirect
+- :rocket: Pass the tag name to the release workflow through the environment & add a `.dockerignore`
+
 ### v1.12.0
 
 - :tada: A single invocation owns the Layer at a time and streams until shortly before the Layer timeout, handing over to the next without a gap. Existing Layers should set their timeout to 900 seconds

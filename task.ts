@@ -439,7 +439,8 @@ export default class Task extends ETL {
         const socket = new DJISocket({
             url: api.url,
             key: api.key,
-            organization: api.organization(session.projects)
+            organization: api.organization(session.projects),
+            unsafe: api.unsafe
         });
 
         let wait = this.timing.reconnect;
