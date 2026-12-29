@@ -7,6 +7,24 @@ controllers and the map pins, lines & polygons of each Project, then streams liv
 the Laser Range Finder target) from the FlightHub 2 web socket, and submits them to TAK as
 Cursor-on-Target.
 
+## Setup
+An Organization Key specific to the agency is required to create the FlightHub integration. Once set up, a user just needs to sign in to FlightHub on the controller of all UAS they wish to be integrated. To get the organization key:
+1.	Log into Flight Hub (fh.dji.com) and click on your username -> My Organization
+  <img width="1461" height="1031" alt="screenshot 1" src="https://github.com/user-attachments/assets/252f296d-d9da-4f8a-a5a3-f47121caed27" />
+
+
+2.	Select Settings (gear wheel)
+<img width="1897" height="892" alt="2" src="https://github.com/user-attachments/assets/109c1e0e-70ba-4ecd-a538-51bce459bd59" />
+
+
+3.	Select Open API Key Management (or Flighthub Sync)
+<img width="435" height="302" alt="3" src="https://github.com/user-attachments/assets/dde141ad-aab4-4414-8aa5-20283aeb2b12" />
+
+
+4.	Copy the existing Organization API key or create new if needed.
+<img width="1161" height="132" alt="4" src="https://github.com/user-attachments/assets/893b7615-3763-4534-8bd7-bed83a53ad69" />
+
+
 ## Architecture
 
 The FlightHub 2 OpenAPI is a polled REST API. Device lists describe which devices exist and whether they
