@@ -210,6 +210,7 @@ and in the feature metadata.
 | `DJI_API_URL` | OpenAPI base URL - default `https://es-flight-api-us.djigate.com`. See [Regions](#regions) |
 | `DJI_API_VERSION` | `v2.0` (default) or `v0.1`. See [API Versions](#api-versions) |
 | `DJI_PROJECTS` | Optional list of Project UUIDs to limit the ETL to. If empty every Project in the Organization is used |
+| `DJI_PROJECT_NAME` | Optional text to limit the ETL to Projects with it in their name, ignoring case. See [Limiting Projects by Name](#limiting-projects-by-name) |
 | `INCLUDE_DOCKS` | Submit Dock locations (default `true`) |
 | `INCLUDE_CONTROLLERS` | Submit Remote Controller locations, which is the location of the pilot (default `true`) |
 | `INCLUDE_OFFLINE` | Also request the state of devices reported as offline (default `false`) |
@@ -224,6 +225,14 @@ The Organization Key is a JWT tied to the user that generated it. That user must
 Project that is to be tracked - an Organization administrator who is not a Project member can list the
 Project's devices but is refused their Thing Model with `200403 Forbidden` and a `path` of
 `device-management/team-view-device`.
+
+### Limiting Projects by Name
+
+With `DJI_PROJECT_NAME` set to `Current`, renaming a finished Project and creating a new `Current` Project clears
+the pins, lines & polygons of the finished Project from TAK once they reach the Layer's stale time.
+
+Aircraft, Docks & Remote Controllers of other Projects are not submitted either, so a device has to be in a matching
+Project to be seen in TAK. If no Project matches, nothing is submitted.
 
 ### Regions
 

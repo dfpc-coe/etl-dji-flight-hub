@@ -38,6 +38,10 @@ const InputSchema = Type.Object({
     }), {
         default: []
     }),
+    'DJI_PROJECT_NAME': Type.String({
+        default: '',
+        description: 'Limit to FlightHub 2 Projects with this text in their name, ignoring case (ie Current) - If empty Projects are not limited by name'
+    }),
     'INCLUDE_DOCKS': Type.Boolean({
         default: true,
         description: 'Submit DJI Dock locations'
@@ -154,13 +158,16 @@ export default class Task extends ETL {
     }
 
     /**
-     * Projects to track - every Project of the Organization unless limited by DJI_PROJECTS
+     * Projects to track - every Project of the Organization unless limited by DJI_PROJECTS or DJI_PROJECT_NAME
      */
     async projects(env: Env, api: DJIApi): Promise<Static<typeof Project>[]> {
+        const name = env.DJI_PROJECT_NAME.trim().toLowerCase();
         const projects = await api.projects();
+        const named = projects.filter((project) => !name || project.name?.toLowerCase().includes(name));
 
         const limit = new Set(env.DJI_PROJECTS.map((project) => project.ProjectUUID.trim()));
-        if (limit.size === 0) return projects;
+        if (limit.size === 0) return named;
+        if (name) return named.filter((project) => limit.has(project.uuid));
 
         return Array.from(limit).map((uuid) => {
             return projects.find((project) => project.uuid === uuid) ?? { uuid };
@@ -380,6 +387,7 @@ export default class Task extends ETL {
         const latest: Map<string, Static<typeof DeviceState>> = new Map();
         const projectOf: Map<string, Static<typeof Project>> = new Map();
         const dirty: Set<string> = new Set();
+        const limited = env.DJI_PROJECTS.length > 0 || env.DJI_PROJECT_NAME.trim() !== '';
         let flushing = false;
 
         const identify = (sn: string, state: Static<typeof DeviceState>): Tracked => {
@@ -388,6 +396,10 @@ export default class Task extends ETL {
 
         const onTelemetry = (telemetry: Telemetry) => {
             const { sn } = telemetry;
+
+            // The socket delivers the devices of every Project in the Organization
+            if (limited && !session.projects.some((project) => telemetry.to.includes(project.uuid))) return;
+
             let state: Static<typeof DeviceState>;
 
             try {
