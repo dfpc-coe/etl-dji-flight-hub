@@ -12,6 +12,9 @@
 
 ### Pending Release
 
+- :tada: Add `DJI_PROJECT_NAME` to limit the ETL to Projects with the given text in their name
+- :bug: Fix live telemetry being submitted for devices outside of the Projects listed in `DJI_PROJECTS`
+
 ### v1.13.0 - 2026-12-25
 
 - :bug: The telemetry web socket connected to its configured host without the SSRF check the REST API calls already had

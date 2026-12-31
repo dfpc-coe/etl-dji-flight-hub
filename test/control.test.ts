@@ -916,6 +916,42 @@ test('control - distributed pins only', async () => {
     }
 });
 
+test('control - limits every feature to projects matching a name', async () => {
+    const api = await mock();
+
+    try {
+        const env = { INCLUDE_PINS: true, DJI_WEBSOCKET: true, STREAM_INTERVAL: 1 };
+        const projects = (submitted: FeatureCollection[]) => new Set(submitted.flatMap((fc) => fc.features)
+            .map((f) => (f.properties.metadata as Record<string, unknown>).project_uuid));
+
+        // Telemetry is only streamed for devices of Project B
+        const { submitted: a } = await run(api, { ...env, DJI_PROJECT_NAME: ' project a ' });
+        assert.deepEqual(projects(a), new Set([PROJECT_A]));
+        assert.ok(a[0].features.some((f) => String(f.id).startsWith('dji-pin-')));
+
+        const { submitted: b } = await run(api, { ...env, DJI_PROJECT_NAME: 'Project B' });
+        assert.deepEqual(projects(b), new Set([PROJECT_B]));
+        assert.ok(b.slice(1).flatMap((fc) => fc.features).some((f) => f.id === `dji-${RC_SN}`));
+    } finally {
+        await api.close();
+    }
+});
+
+test('control - streaming honours the project list', async () => {
+    const api = await mock();
+
+    try {
+        const { submitted } = await run(api, {
+            DJI_WEBSOCKET: true, STREAM_INTERVAL: 1,
+            DJI_PROJECTS: [{ ProjectUUID: PROJECT_A }]
+        });
+
+        assert.ok(!submitted.flatMap((fc) => fc.features).some((f) => f.id === `dji-${RC_SN}`));
+    } finally {
+        await api.close();
+    }
+});
+
 const VIDEO = { INCLUDE_VIDEO: true, INCLUDE_DOCKS: false, INCLUDE_CONTROLLERS: false };
 
 test('video - enabled by default', async () => {
