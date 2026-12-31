@@ -40,7 +40,7 @@ const InputSchema = Type.Object({
     }),
     'DJI_PROJECT_NAME': Type.String({
         default: '',
-        description: 'Limit to FlightHub 2 Projects with this text in their name, ignoring case (ie Current) - If empty Projects are not limited by name'
+        description: 'Limit to FlightHub 2 Projects with this text in their name - Any text can be used & case is ignored, ie Current matches Current SAR Incident. If empty Projects are not limited by name'
     }),
     'INCLUDE_DOCKS': Type.Boolean({
         default: true,

@@ -228,11 +228,41 @@ Project's devices but is refused their Thing Model with `200403 Forbidden` and a
 
 ### Limiting Projects by Name
 
-With `DJI_PROJECT_NAME` set to `Current`, renaming a finished Project and creating a new `Current` Project clears
-the pins, lines & polygons of the finished Project from TAK once they reach the Layer's stale time.
+By default every Project in the Organization is submitted. Set `DJI_PROJECT_NAME` to only submit Projects with that
+text anywhere in their name. **Any text can be used** - there is no reserved word, and upper & lower case are treated
+the same.
 
-Aircraft, Docks & Remote Controllers of other Projects are not submitted either, so a device has to be in a matching
-Project to be seen in TAK. If no Project matches, nothing is submitted.
+| `DJI_PROJECT_NAME` | Projects submitted |
+| ------------------ | ------------------ |
+| *(empty)* | Every Project |
+| `Current` | `Current LE Incident`, `Current SAR Incident`, `Current Fire Incident` |
+| `SAR` | `Current SAR Incident`, `SAR Training` |
+| `[TAK]` | `[TAK] County Fair`, `Wildfire [TAK]` |
+
+#### Why limit Projects by name?
+
+Over a mission a Project can fill up with pins, lines & polygons, all of which stay in TAK indefinitely. Deleting them
+in TAK does not help as they come back on the next sync, and an agency may not want to delete them one by one in
+FlightHub 2, both because of the time it takes and because they document the incident.
+
+Limiting Projects by name gives each mission a clean slate. For example, with `DJI_PROJECT_NAME` set to `Current`:
+
+1. Keep fresh Projects ready to use, such as `Current LE Incident`, `Current SAR Incident` & `Current Fire Incident`.
+   All of them match, so all of them are shown in TAK
+2. When a mission is over, rename its Project, for example to the case number. It no longer matches, so its elements
+   leave TAK while everything is still saved in FlightHub 2
+3. Create a new, empty `Current` Project for the next mission
+
+The Layer does not have to be edited for each incident, unlike `DJI_PROJECTS` which needs the UUID of every Project.
+
+#### Behaviour
+
+- Projects are checked every minute. The elements of a Project that no longer matches are not deleted immediately, they
+  age out at the Layer's stale time
+- Aircraft, Docks & Remote Controllers are limited too, so a device has to be in a matching Project to be seen in TAK.
+  A missing aircraft is a sign that it is in the wrong Project
+- If no Project matches, nothing is submitted
+- If `DJI_PROJECTS` is also set, a Project has to match both
 
 ### Regions
 
