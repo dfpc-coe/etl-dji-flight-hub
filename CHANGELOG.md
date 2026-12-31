@@ -12,6 +12,8 @@
 
 ### Pending Release
 
+- :tada: Add the `LASER_ICON` input - the icon of the Laser Range Finder target, chosen with the CloudTAK icon picker and defaulting to the `Sensor/Laser Rangefinder` icon of the CloudTAK iconset
+
 ### v1.13.0 - 2026-12-25
 
 - :bug: The telemetry web socket connected to its configured host without the SSRF check the REST API calls already had

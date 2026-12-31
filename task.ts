@@ -13,6 +13,9 @@ import { Ownership } from './lib/ownership.js';
 import { every, sleep, within } from './lib/timers.js';
 import { VideoStreams } from './lib/video.js';
 
+// `Sensor/Laser Rangefinder` icon of the CloudTAK iconset - https://github.com/dfpc-coe/CloudTAK-Data
+const LASER_ICON = 'ec114d2e-0693-4779-920a-b311ae75d655/Sensor/Laser Rangefinder';
+
 /**
  * The Input Schema contains the environment object that will be requested via the CloudTAK UI
  * It should be a valid TypeBox object - https://github.com/sinclairzx81/typebox
@@ -62,6 +65,11 @@ const InputSchema = Type.Object({
         default: true,
         description: 'Forward the live video of online aircraft to the CloudTAK Media Server & attach it to the aircraft - uses a FlightHub 2 stream converter per aircraft and may consume the livestream minutes of the plan'
     }),
+    'LASER_ICON': Type.Optional(Type.String({
+        '@widget': 'icon',
+        default: LASER_ICON,
+        description: 'Icon of the Laser Range Finder target - leave blank to use the default icon of the type'
+    })),
     'DJI_WEBSOCKET': Type.Boolean({
         default: true,
         description: 'After the Thing Model snapshot, hold the FlightHub 2 web socket open until shortly before the Layer timeout and submit live telemetry as it arrives'
@@ -423,7 +431,7 @@ export default class Task extends ETL {
                     if (!state) continue;
 
                     const tracked = identify(sn, state);
-                    if (this.included(env, tracked)) features.push(...stateToFeatures(tracked, state, true, video?.url(sn)));
+                    if (this.included(env, tracked)) features.push(...stateToFeatures(tracked, state, true, video?.url(sn), env.LASER_ICON?.trim()));
                 }
 
                 dirty.clear();
@@ -512,7 +520,8 @@ export default class Task extends ETL {
         if (first && video) await this.reconcile(session, ownership, video);
 
         const features = states.flatMap(({ entry, state }) => {
-            return stateToFeatures(entry, state, false, entry.device.device_online_status ? video?.url(entry.device.sn) : undefined);
+            const url = entry.device.device_online_status ? video?.url(entry.device.sn) : undefined;
+            return stateToFeatures(entry, state, false, url, env.LASER_ICON?.trim());
         });
 
         if (env.INCLUDE_PINS) {
