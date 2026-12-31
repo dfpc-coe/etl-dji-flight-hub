@@ -175,7 +175,7 @@ Note that:
 | Aircraft | `a-f-A-M-H-Q` | Device alias, otherwise `<gateway alias> <model>` |
 | Dock | `a-f-G-I-B-A` | Device alias, otherwise `<model> <serial>` |
 | Remote Controller | `a-f-G-U-C-V-U-R` | Device alias, otherwise `<model> <serial>` |
-| Laser Range Finder target | `b-m-p-s-p-i` (Sensor Point of Interest) | `<aircraft callsign> RNG`, uid `dji-<serial>-rng` |
+| Laser Range Finder target | `b-m-p-s-p-i` (Sensor Point of Interest) | `<aircraft callsign> RNG`, uid `dji-<serial>-rng`. Drawn with the `LASER_ICON` icon |
 
 | CoT | Thing Model Property | Notes |
 | --- | -------------------- | ----- |
@@ -216,6 +216,7 @@ and in the feature metadata.
 | `INCLUDE_PINS` | Submit the map pins, lines & polygons of each Project (default `true`). See [Map Pins](#map-pins) |
 | `PINS_DISTRIBUTED_ONLY` | Only submit elements from groups distributed to Remote Controllers, skipping the Default group (default `false`) |
 | `INCLUDE_VIDEO` | Forward the live video of online aircraft to the CloudTAK Media Server and attach it to the aircraft (default `true`). See [Live Video](#live-video) |
+| `LASER_ICON` | Icon of the Laser Range Finder target, picked with the CloudTAK icon selector (default the `Sensor/Laser Rangefinder` icon of the [CloudTAK iconset](https://github.com/dfpc-coe/CloudTAK-Data)). Left blank the target uses the default icon of its type |
 | `DJI_WEBSOCKET` | Stream live telemetry from the FlightHub 2 web socket after the Thing Model snapshot (default `true`). See [Live Telemetry Stream](#live-telemetry-stream) |
 | `STREAM_INTERVAL` | Seconds between live submissions (default `2`) |
 | `DEBUG` | Print submitted features in the logs |

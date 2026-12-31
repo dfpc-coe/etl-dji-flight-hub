@@ -756,6 +756,20 @@ test('control - business errors fail the invocation', async () => {
     }
 });
 
+test('control - a blank laser icon uses the default icon of the type', async () => {
+    const api = await mock();
+
+    try {
+        const { submitted } = await run(api, { DJI_WEBSOCKET: true, STREAM_INTERVAL: 1, LASER_ICON: '' });
+
+        const laser = submitted.flatMap((fc) => fc.features).find((f) => f.id === 'dji-1581F7FVC253H00D9BPW-rng')!;
+        assert.equal(laser.properties.type, 'b-m-p-s-p-i');
+        assert.equal(laser.properties.icon, undefined);
+    } finally {
+        await api.close();
+    }
+});
+
 test('control - streams live telemetry over the web socket', async () => {
     const api = await mock();
 
@@ -819,6 +833,7 @@ test('control - streams live telemetry over the web socket', async () => {
 
         const first = live.find((f) => f.id === 'dji-1581F7FVC253H00D9BPW-rng')!;
         assert.equal(first.properties.type, 'b-m-p-s-p-i');
+        assert.equal(first.properties.icon, 'ec114d2e-0693-4779-920a-b311ae75d655/Sensor/Laser Rangefinder');
         assert.equal(first.properties.callsign, 'Matrice 4E RNG');
         assert.deepEqual(first.geometry.coordinates, [-108.5363, 39.0802, 1398.2]);
         const laser = first.properties.metadata as Record<string, unknown>;

@@ -92,7 +92,8 @@ export function stateToFeatures(
     tracked: Tracked,
     state: Static<typeof DeviceState>,
     live = false,
-    video?: string
+    video?: string,
+    icon?: string
 ): Static<typeof Feature.InputFeature>[] {
     const { device, device_class, gateway, project } = tracked;
 
@@ -198,7 +199,7 @@ export function stateToFeatures(
     }
 
     if (target) {
-        features.push({
+        const point: Static<typeof Feature.InputFeature> = {
             id: `dji-${device.sn}-rng`,
             type: 'Feature',
             properties: {
@@ -227,7 +228,11 @@ export function stateToFeatures(
                 type: 'Point',
                 coordinates: [target.longitude, target.latitude, target.altitude ?? 0]
             }
-        });
+        };
+
+        if (icon) point.properties.icon = icon;
+
+        features.push(point);
     }
 
     return features;
